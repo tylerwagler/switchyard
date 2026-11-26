@@ -10,13 +10,12 @@ use serde_json::{Map, Value};
 use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::WireFormat;
-use crate::llm::{ClientTemperature, ContentBlock, LlmRequest, Tool, ToolChoice};
+use crate::llm::{
+    ANTHROPIC_REQUEST_KEY, ClientTemperature, ContentBlock, LlmRequest, Tool, ToolChoice,
+};
 use crate::policy::{SamplingPolicy, TranslationPolicy};
 use crate::util::push_lossy;
 use switchyard_protocol::MAX_IR_TEMPERATURE;
-
-// Internal provenance survives mutations that invalidate exact request replay.
-pub(crate) const ANTHROPIC_REQUEST_KEY: &str = "switchyard_anthropic_request";
 
 /// Scales temperature between ranges with a minimum of zero.
 pub(crate) fn scale_temperature(temperature: f64, source_max: f64, target_max: f64) -> f64 {
