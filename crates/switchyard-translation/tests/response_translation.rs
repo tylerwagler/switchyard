@@ -29,8 +29,20 @@ fn responses_tool_arguments_are_not_double_encoded() -> TestResult {
         (json!("not JSON"), json!("not JSON")),
         (json!({"city": "Paris"}), json!({"city": "Paris"})),
     ] {
-        let body = json!({"output": [{"type": "function_call", "call_id": "call_1",
-            "name": "lookup", "arguments": arguments}]});
+        let item = json!({"type": "function_call", "call_id": "call_1",
+            "name": "lookup", "arguments": arguments});
+        let body = json!({"model": "fixture", "input": [item]});
+        let request = engine.decode_request(format, &body, &policy)?.request;
+        assert_eq!(engine.encode_request(format, &request, &policy)?.body, body);
+        let output = engine
+            .encode_request(format, &request, &normalized_policy())?
+            .body;
+        let request_wire = expected
+            .as_str()
+            .map_or_else(|| expected.to_string(), str::to_owned);
+        assert_eq!(output["input"][0]["arguments"], request_wire);
+
+        let body = json!({"output": [item]});
         let response = engine.decode_response(format, &body, &policy)?.response;
         assert_eq!(
             engine.encode_response(format, &response, &policy)?.body,
@@ -53,6 +65,51 @@ fn responses_tool_arguments_are_not_double_encoded() -> TestResult {
             .filter_map(|event| event["delta"].as_str())
             .collect();
         assert_eq!(serde_json::from_str::<Value>(&arguments)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn chat_tool_arguments_keep_invalid_json_as_strings() -> TestResult {
+    let engine = TranslationEngine::default();
+    for (arguments, expected) in [
+        ("not JSON", json!("not JSON")),
+        (r#"{"path":"#, json!(r#"{"path":"#)),
+        (r#"{"raw":"not JSON"}"#, json!({"raw": "not JSON"})),
+        (r#"{"path":"README.md"}"#, json!({"path": "README.md"})),
+    ] {
+        let message = json!({"role": "assistant", "content": null, "tool_calls": [{
+            "id": "call_lookup", "type": "function",
+            "function": {"name": "lookup", "arguments": arguments}
+        }]});
+        let body = json!({"choices": [{"message": message, "finish_reason": "tool_calls"}]});
+        for policy in [TranslationPolicy::default(), normalized_policy()] {
+            let response = engine
+                .decode_response(WireFormat::OpenAiChat, &body, &policy)?
+                .response;
+            let ContentBlock::ToolCall(call) = &response.outputs[0].content[0] else {
+                panic!("expected a tool call");
+            };
+            assert_eq!(call.arguments, expected);
+            let encoded = engine
+                .encode_response(WireFormat::OpenAiChat, &response, &policy)?
+                .body;
+            assert_eq!(
+                encoded["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+                arguments
+            );
+            let request = engine
+                .decode_request(
+                    WireFormat::OpenAiChat,
+                    &json!({"messages": [message]}),
+                    &policy,
+                )?
+                .request;
+            let ContentBlock::ToolCall(call) = &request.messages[0].content[0] else {
+                panic!("expected a history tool call");
+            };
+            assert_eq!(call.arguments, expected);
+        }
     }
     Ok(())
 }

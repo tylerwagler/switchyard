@@ -44,6 +44,19 @@ impl FormatCodec for OpenAiChatCodec {
 
     fn decode_request(&self, body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
         let body = object(body, "$")?;
+        if let Some(n) = body.get("n") {
+            let n = n.as_u64().ok_or_else(|| TranslationError::InvalidValue {
+                path: "$.n".to_string(),
+                message: "expected a non-negative integer".to_string(),
+            })?;
+            if n > 1 {
+                return Err(TranslationError::InvalidValue {
+                    path: "$.n".to_string(),
+                    message: "multiple OpenAI Chat choices are not supported; set `n` to 1"
+                        .to_string(),
+                });
+            }
+        }
         let mut diagnostics = Vec::new();
         let (temperature, client_temperature) = decode_temperature(body, MAX_TEMPERATURE);
         let mut request = LlmRequest {
@@ -127,14 +140,6 @@ impl FormatCodec for OpenAiChatCodec {
                     }
                 }
                 if role == Role::Tool {
-                    let text = content
-                        .iter()
-                        .filter_map(|block| match block {
-                            ContentBlock::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
                     let tool_call_id = message
                         .get("tool_call_id")
                         .and_then(Value::as_str)
@@ -144,7 +149,7 @@ impl FormatCodec for OpenAiChatCodec {
                         Role::User,
                         vec![ContentBlock::ToolResult(ToolResult {
                             tool_call_id,
-                            content: vec![ContentBlock::Text { text }],
+                            content,
                             is_error: message.get("is_error").and_then(Value::as_bool),
                         })],
                     ));
@@ -811,7 +816,7 @@ pub(crate) fn decode_openai_tool_call(
 /// Parses stringified tool-call arguments when possible.
 pub(crate) fn parse_arguments(value: &Value) -> Value {
     match value {
-        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| json!({"raw": text})),
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
         other => other.clone(),
     }
 }
