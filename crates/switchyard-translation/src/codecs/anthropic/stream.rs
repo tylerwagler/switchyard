@@ -81,6 +81,21 @@ impl StreamCodec for AnthropicMessagesStreamCodec {
         }
 
         match raw.get("type").and_then(Value::as_str) {
+            // The neutral chunks carry no block boundaries, so the encoder state would keep the
+            // last block open and hold a second tool call back. `finish` would then close or
+            // send those blocks again after the replayed `message_delta`.
+            Some("content_block_start") => state.emitted_content_block = true,
+            Some("content_block_stop") => {
+                state.text_block_started = false;
+                state.reasoning_block_started = false;
+                if let Some(tool) = state
+                    .active_anthropic_tool
+                    .take()
+                    .and_then(|index| state.tool_states.get_mut(&index))
+                {
+                    tool.started = false;
+                }
+            }
             // Anthropic carries the stop reason and usage in `message_delta`, but the separate
             // `message_stop` event is what actually terminates the stream.
             Some("message_delta") if normalized_stop => state.emitted_message_delta = true,

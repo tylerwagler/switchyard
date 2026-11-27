@@ -556,6 +556,97 @@ fn replayed_anthropic_terminal_delta_finishes_with_message_stop_only() -> TestRe
     Ok(())
 }
 
+// An Anthropic reader stops at the terminal `message_delta`, so `finish` runs on every replayed
+// stream. The blocks the upstream already closed must stay closed.
+#[test]
+fn replayed_anthropic_closed_blocks_finish_with_message_stop_only() -> TestResult {
+    let engine = TranslationEngine::default();
+    let format = WireFormat::AnthropicMessages;
+    let start = json!({
+        "type": "message_start",
+        "message": {"id": "msg_replay", "model": "claude", "usage": {"input_tokens": 3, "output_tokens": 0}}
+    });
+    let tool_stop = json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+        "usage": {"output_tokens": 9}
+    });
+    let end_turn = json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+        "usage": {"output_tokens": 9}
+    });
+    let thinking = [
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hm"}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+    ];
+    let tool = |index: usize, id: &str| {
+        [
+            json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": "Read", "input": {}}}),
+            json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"/etc/hosts\"}"}}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]
+    };
+    let text = [
+        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "391"}}),
+        json!({"type": "content_block_stop", "index": 1}),
+    ];
+    let redacted = [
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "redacted_thinking", "data": "x"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+    ];
+
+    let streams: [(&str, Vec<Value>); 3] = [
+        (
+            "thinking then text",
+            [
+                vec![start.clone()],
+                thinking.to_vec(),
+                text.to_vec(),
+                vec![end_turn.clone()],
+            ]
+            .concat(),
+        ),
+        (
+            "thinking then two tool calls",
+            [
+                vec![start.clone()],
+                thinking.to_vec(),
+                tool(1, "toolu_a").to_vec(),
+                tool(2, "toolu_b").to_vec(),
+                vec![tool_stop],
+            ]
+            .concat(),
+        ),
+        (
+            "a block with no neutral content",
+            [vec![start], redacted.to_vec(), vec![end_turn]].concat(),
+        ),
+    ];
+
+    for (name, events) in streams {
+        let mut decode_state = StreamTranslationState::new(format, format);
+        let mut encode_state = StreamTranslationState::new(format, format);
+        for event in events {
+            let preserved = engine.decode_stream_event(&mut decode_state, format, event.clone())?;
+            assert_eq!(
+                engine.encode_stream_event(&mut encode_state, format, preserved)?,
+                vec![event],
+                "{name}"
+            );
+        }
+        assert_eq!(
+            engine.finish_stream(&mut encode_state, format)?,
+            vec![json!({"type": "message_stop"})],
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
 // Cross-format encoding discards provider-specific fields and uses normalized chunks.
 #[test]
 fn preserved_cross_format_event_uses_normalized_content() -> TestResult {
