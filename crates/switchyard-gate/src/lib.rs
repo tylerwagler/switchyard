@@ -293,6 +293,26 @@ fn shape_model_list(bytes: &[u8], visible: impl Fn(&str) -> bool) -> Option<Vec<
             model.insert("name".to_string(), serde_json::Value::String(display));
         }
     }
+    // The server filled these from every route, so they would name the models removed above.
+    let ids: Vec<serde_json::Value> = data.iter().filter_map(|m| m.get("id").cloned()).collect();
+    let list_object = list.as_object_mut()?;
+    let default_hidden = list_object
+        .get("default_model")
+        .is_some_and(|default| !ids.contains(default));
+    for (key, value) in [
+        ("first_id", ids.first().cloned()),
+        ("last_id", ids.last().cloned()),
+        (
+            "default_model",
+            default_hidden.then(|| ids.first().cloned()).flatten(),
+        ),
+        ("model_pool", Some(serde_json::Value::Array(ids.clone()))),
+    ] {
+        let replace = key != "default_model" || default_hidden;
+        if replace && let Some(slot) = list_object.get_mut(key) {
+            *slot = value.unwrap_or(serde_json::Value::Null);
+        }
+    }
     serde_json::to_vec(&list).ok()
 }
 
@@ -606,6 +626,35 @@ mod tests {
             .map(|m| m["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["qwen"]);
+    }
+
+    #[test]
+    fn model_list_summary_fields_name_only_listed_models() {
+        let list = json!({"object": "list", "data": [
+            {"id": "deepseek", "role": "personal"},
+            {"id": "ferret", "role": "bot"},
+            {"id": "gemma", "role": "small"},
+            {"id": "qwen", "role": "main"},
+            {"id": "safeguards-judge", "role": "judge"},
+        ],
+        "models": [], "has_more": false,
+        "first_id": "deepseek", "last_id": "safeguards-judge",
+        "default_model": "deepseek",
+        "model_pool": ["deepseek", "ferret", "gemma", "qwen", "safeguards-judge"]});
+        let bytes = serde_json::to_vec(&list).unwrap();
+        let out = shape_model_list(&bytes, |id| id != "deepseek").unwrap();
+        let out: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(out["first_id"], "gemma");
+        assert_eq!(out["last_id"], "qwen");
+        assert_eq!(out["default_model"], "gemma");
+        assert_eq!(out["model_pool"], json!(["gemma", "qwen"]));
+
+        // A default the caller can see is kept.
+        let list = json!({"data": [{"id": "gemma"}, {"id": "qwen"}], "default_model": "qwen"});
+        let out = shape_model_list(&serde_json::to_vec(&list).unwrap(), |_| true).unwrap();
+        let out: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(out["default_model"], "qwen");
+        assert!(out.get("model_pool").is_none(), "absent fields stay absent");
     }
 
     #[test]
