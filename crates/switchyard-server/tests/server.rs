@@ -2305,6 +2305,59 @@ async fn metrics_exposes_switchyard_otel_instruments() -> TestResult {
     Ok(())
 }
 
+// A client that also speaks the caller's format receives the caller's body unchanged on that
+// endpoint, instead of a translation into its default format.
+#[tokio::test]
+async fn a_caller_format_the_client_lists_passes_through_unchanged() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let state = load_test_config(&format!(
+        r#"
+schema_version = 1
+
+[llm_clients.both]
+format = ["anthropic_messages", "openai_chat"]
+base_url = "{base_url}"
+max_retries = 0
+
+[targets.both]
+id = "model/both"
+llm_client = "both"
+
+[routes.both]
+id = "switchyard/both"
+type = "passthrough"
+target = "both"
+"#,
+        base_url = upstream.base_url
+    ))?;
+    let app = build_switchyard_router(state);
+    let response = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "switchyard/both",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": true}
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+
+    // The probe's empty body, then the caller's request with only the model replaced.
+    let calls = upstream.calls.lock().await.clone();
+    assert_eq!(calls.first(), Some(&json!({})));
+    assert_eq!(
+        calls.last(),
+        Some(&json!({
+            "model": "model/both",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": true}
+        }))
+    );
+    Ok(())
+}
+
 // A successful cross-provider request must expose any contract weakening in runtime telemetry.
 #[tokio::test]
 async fn metrics_exposes_lossy_outbound_request_translation() -> TestResult {

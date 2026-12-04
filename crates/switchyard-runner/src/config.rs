@@ -1170,7 +1170,7 @@ impl DeploymentConfig {
         Some(DecisionTarget {
             target: name.to_string(),
             model: target.id.clone(),
-            format: client.format.wire_format(),
+            format: client.format.primary().wire_format(),
             base_url: client.base_url.as_str().to_string(),
             extra_body: target.extra_body.clone(),
             reasoning_effort: target.reasoning_effort.clone(),
@@ -1709,8 +1709,14 @@ impl DeploymentConfig {
 
         for (name, client_config) in &self.llm_clients {
             validate_value("llm client name", name)?;
+            // A forwarded login belongs to one provider family, so it fixes the caller's format.
+            if client_config.forward_auth && client_config.format.0.len() > 1 {
+                return Err(RunnerError::configuration(format!(
+                    "llm client {name} with forward_auth must use a single format"
+                )));
+            }
             if client_config.responses_reasoning.is_some()
-                && !matches!(client_config.format, ClientFormat::OpenAiResponses)
+                && !client_config.format.contains(ClientFormat::OpenAiResponses)
             {
                 return Err(RunnerError::configuration(format!(
                     "llm client {name} responses_reasoning is only valid for openai_responses"
@@ -1719,6 +1725,7 @@ impl DeploymentConfig {
             let backend = build_backend(
                 name,
                 client_config,
+                client_config.format.primary(),
                 &BTreeMap::new(),
                 &BTreeSet::new(),
                 None,
@@ -1749,7 +1756,9 @@ impl DeploymentConfig {
                     )));
                 }
                 // Anthropic rejects any other value with a 400 on every request.
-                if matches!(client_config.format, ClientFormat::AnthropicMessages)
+                if client_config
+                    .format
+                    .contains(ClientFormat::AnthropicMessages)
                     && !ANTHROPIC_EFFORTS.contains(&effort.as_str())
                 {
                     return Err(RunnerError::configuration(format!(
@@ -1758,17 +1767,26 @@ impl DeploymentConfig {
                     )));
                 }
             }
+            let backend = |format| {
+                build_backend(
+                    &target.llm_client,
+                    client_config,
+                    format,
+                    &target.extra_body,
+                    &target.omit_body_fields,
+                    target.reasoning_effort.clone(),
+                )
+            };
+            let other_backends = client_config
+                .format
+                .others()
+                .map(backend)
+                .collect::<RunnerResult<Vec<_>>>()?;
             model_configs.push(
                 ModelConfig::new(
                     target_name.as_str(),
-                    build_backend(
-                        &target.llm_client,
-                        client_config,
-                        &target.extra_body,
-                        &target.omit_body_fields,
-                        target.reasoning_effort.clone(),
-                    )?,
-                    None,
+                    backend(client_config.format.primary())?,
+                    (!other_backends.is_empty()).then_some(other_backends),
                 )
                 .with_responses_reasoning(client_config.responses_reasoning.unwrap_or_default())
                 .with_sampling(client_config.sampling)
@@ -1892,7 +1910,7 @@ impl DeploymentConfig {
                         ))
                     })?;
             if client_config.forward_auth {
-                let target_auth = client_config.format.caller_auth_kind();
+                let target_auth = client_config.format.primary().caller_auth_kind();
                 has_mixed_families |= caller_auth.is_some_and(|kind| kind != target_auth);
                 caller_auth = Some(target_auth);
                 forwarding_origins.insert(client_config.base_url.0.origin().ascii_serialization());
@@ -2011,7 +2029,7 @@ impl DeploymentConfig {
         let client = clients.get(&efficient_target.llm_client)?;
         Some(ModelPropertiesProbe {
             model: ModelId::from(efficient_target_name),
-            format: client_config.format.wire_format(),
+            format: client_config.format.primary().wire_format(),
             client: Arc::clone(client),
         })
     }
@@ -2125,7 +2143,10 @@ impl<'de> Deserialize<'de> for HttpBaseUrl {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LlmClientConfig {
-    format: ClientFormat,
+    /// The wire formats the server speaks. The first is the default: a request in another
+    /// format is translated into it. A request in a later listed format is sent to that
+    /// endpoint unchanged while the server answers there.
+    format: ClientFormats,
     base_url: HttpBaseUrl,
     /// Opt-in context discovery for VGR's efficient target. Unset disables discovery.
     context_discovery: Option<ContextDiscovery>,
@@ -2202,7 +2223,7 @@ struct TargetConfig {
     reasoning_effort: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 enum ClientFormat {
     #[serde(rename = "openai_chat")]
     OpenAiChat,
@@ -2229,9 +2250,58 @@ impl ClientFormat {
     }
 }
 
+/// One format, or a list whose first entry is the default. Never empty, never repeats a format.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "ClientFormatsInput")]
+struct ClientFormats(Vec<ClientFormat>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ClientFormatsInput {
+    One(ClientFormat),
+    Many(Vec<ClientFormat>),
+}
+
+impl TryFrom<ClientFormatsInput> for ClientFormats {
+    type Error = &'static str;
+
+    fn try_from(input: ClientFormatsInput) -> Result<Self, Self::Error> {
+        let formats = match input {
+            ClientFormatsInput::One(format) => vec![format],
+            ClientFormatsInput::Many(formats) => formats,
+        };
+        if formats.is_empty() {
+            return Err("format must name at least one format");
+        }
+        if formats
+            .iter()
+            .enumerate()
+            .any(|(index, format)| formats[..index].contains(format))
+        {
+            return Err("format lists a format twice");
+        }
+        Ok(Self(formats))
+    }
+}
+
+impl ClientFormats {
+    fn primary(&self) -> ClientFormat {
+        self.0[0]
+    }
+
+    fn others(&self) -> impl Iterator<Item = ClientFormat> + '_ {
+        self.0[1..].iter().copied()
+    }
+
+    fn contains(&self, format: ClientFormat) -> bool {
+        self.0.contains(&format)
+    }
+}
+
 fn build_backend(
     client_name: &str,
     config: &LlmClientConfig,
+    format: ClientFormat,
     extra_body: &BTreeMap<String, Value>,
     omit_body_fields: &BTreeSet<String>,
     reasoning_effort: Option<String>,
@@ -2268,7 +2338,7 @@ fn build_backend(
         failure_cooldown: Duration::from_millis(config.failure_cooldown_ms),
         timeout: config.timeout_ms.map(Duration::from_millis),
     };
-    let backend = match config.format {
+    let backend = match format {
         ClientFormat::OpenAiChat => Backend::OpenAiChat(http),
         ClientFormat::OpenAiResponses => Backend::OpenAiResponses(http),
         ClientFormat::AnthropicMessages => Backend::Anthropic(http),
@@ -4116,6 +4186,7 @@ target = "azure"
         let backend = build_backend(
             "primary",
             client,
+            client.format.primary(),
             &target.extra_body,
             &target.omit_body_fields,
             None,
@@ -4155,6 +4226,7 @@ target = "azure"
         let backend = build_backend(
             "primary",
             client,
+            client.format.primary(),
             &target.extra_body,
             &target.omit_body_fields,
             None,
@@ -4175,7 +4247,14 @@ target = "azure"
                 "format = \"openai_chat\"\nbase_url = \"https://example.test/v1\"\n{setting}"
             );
             let config: LlmClientConfig = toml::from_str(&source).expect("valid deadline config");
-            let backend = build_backend("test", &config, &BTreeMap::new(), &BTreeSet::new(), None);
+            let backend = build_backend(
+                "test",
+                &config,
+                config.format.primary(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                None,
+            );
             if expected == Some(0) {
                 assert!(backend.is_err());
             } else {
@@ -4329,6 +4408,43 @@ target = "azure"
         );
         runner_from_toml(&provider)?;
         Ok(())
+    }
+
+    #[test]
+    fn a_client_lists_formats_with_the_default_first() -> RunnerResult<()> {
+        let config: LlmClientConfig = toml::from_str(
+            "format = [\"anthropic_messages\", \"openai_chat\", \"openai_responses\"]\nbase_url = \"https://example.test/v1\"",
+        )
+        .map_err(|error| RunnerError::configuration(error.to_string()))?;
+        assert_eq!(config.format.primary(), ClientFormat::AnthropicMessages);
+        assert_eq!(
+            config.format.others().collect::<Vec<_>>(),
+            [ClientFormat::OpenAiChat, ClientFormat::OpenAiResponses]
+        );
+        let valid = format!(
+            "{VALID_CONFIG}\n[llm_clients.unused]\nformat = [\"anthropic_messages\", \"openai_chat\"]\nbase_url = \"https://example.test/v1\"\n"
+        );
+        runner_from_toml(&valid)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_client_format_list_rejects_empty_repeated_and_forwarded_lists() {
+        for (formats, extra, expected) in [
+            ("[]", "", "at least one format"),
+            ("[\"openai_chat\", \"openai_chat\"]", "", "a format twice"),
+            (
+                "[\"anthropic_messages\", \"openai_chat\"]",
+                "forward_auth = true\n",
+                "single format",
+            ),
+        ] {
+            let invalid = format!(
+                "{VALID_CONFIG}\n[llm_clients.unused]\nformat = {formats}\nbase_url = \"https://example.test/v1\"\n{extra}"
+            );
+            let message = error_message(&invalid);
+            assert!(message.contains(expected), "{formats}: {message}");
+        }
     }
 
     #[test]

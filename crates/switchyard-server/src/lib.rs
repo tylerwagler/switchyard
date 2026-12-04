@@ -1229,7 +1229,7 @@ fn llm_json_body(
 #[allow(clippy::type_complexity, clippy::result_large_err)]
 fn resolve_route(
     state: &ServerState,
-    metadata: Metadata,
+    mut metadata: Metadata,
     mut body: Value,
     wire_format: WireFormat,
 ) -> std::result::Result<(&Route, Request), Response> {
@@ -1289,6 +1289,8 @@ fn resolve_route(
             "unsupported_capability",
         ));
     }
+    // A client with a backend in the caller's format sends the request there unchanged.
+    metadata.wire_format = Some(wire_format);
     let request = Request {
         llm_request,
         raw_request: Some(body),

@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use http::StatusCode;
+use parking_lot::Mutex;
 use reqwest::RequestBuilder;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use serde_json::{Map, Value, json};
@@ -189,7 +190,13 @@ pub struct TranslatingLlmClient {
     cooldown_epoch: Instant,
     // Milliseconds since cooldown_epoch. Each atomic is independent, so relaxed ordering suffices.
     unavailable_until: HashMap<ModelId, AtomicU64>,
+    // Completion URL of each extra backend -> when it was probed and whether the server has it.
+    native_probes: Mutex<HashMap<String, (Instant, bool)>>,
 }
+
+/// How long a native-format probe result is trusted before the endpoint is probed again.
+const NATIVE_PROBE_TTL: Duration = Duration::from_secs(60);
+const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl TranslatingLlmClient {
     /// Builds a client over the given [`ModelConfig`]s, with a fresh shared HTTP
@@ -228,6 +235,7 @@ impl TranslatingLlmClient {
             is_rate_limit_cooldown_enabled: true,
             cooldown_epoch: Instant::now(),
             unavailable_until,
+            native_probes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -270,6 +278,53 @@ impl TranslatingLlmClient {
     pub fn supports_auxiliary(&self, target_name: &ModelId, operation: AuxiliaryOperation) -> bool {
         self.backend_for(target_name, operation.wire_format())
             .is_some()
+    }
+
+    /// Whether the server behind an extra backend answers on its completion endpoint.
+    ///
+    /// POSTs an empty JSON object, which a server rejects without generating anything. Only
+    /// 404, 405 and 501 count as a missing endpoint; any other status, including 400 and 401,
+    /// means the route exists. A transport failure counts as missing. The answer is cached for
+    /// [`NATIVE_PROBE_TTL`].
+    async fn server_has_endpoint(&self, backend: &Backend) -> bool {
+        let url = backend.url();
+        let previous = self.native_probes.lock().get(&url).copied();
+        if let Some((probed_at, answer)) = previous
+            && probed_at.elapsed() < NATIVE_PROBE_TTL
+        {
+            return answer;
+        }
+        let builder = self
+            .forward_auth_client
+            .post(&url)
+            .timeout(NATIVE_PROBE_TIMEOUT)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}");
+        let builder = apply_extra_headers(builder, backend);
+        let answer = match backend.apply_auth(builder, None).send().await {
+            Ok(response) => !matches!(
+                response.status(),
+                StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::NOT_IMPLEMENTED
+            ),
+            Err(error) => {
+                tracing::warn!(%url, error = %convert_reqwest_error(error), "native format probe failed");
+                false
+            }
+        };
+        if previous.map(|(_, answer)| answer) != Some(answer) {
+            tracing::info!(
+                %url,
+                format = %backend.wire_format(),
+                native = answer,
+                "native format probe"
+            );
+        }
+        self.native_probes
+            .lock()
+            .insert(url, (Instant::now(), answer));
+        answer
     }
 
     /// Reads llama.cpp model properties through the backend's configured auth and headers.
@@ -749,7 +804,11 @@ impl TranslatingLlmClient {
 
     /// Calls the selected target using its configured provider model and backend.
     /// `target_name` takes precedence over the request's model field.
-    /// Request metadata selects the wire format, falling back to the target's default.
+    ///
+    /// The request metadata's wire format is the caller's format. When the target has a
+    /// backend for it and the server answers on that endpoint, the request goes there and a
+    /// same-format body passes through unchanged. Otherwise it is translated for the target's
+    /// default backend.
     pub async fn call_rewrite_model(
         &self,
         request: Request,
@@ -769,22 +828,29 @@ impl TranslatingLlmClient {
             })?;
         llm_request.model = Some(self.provider_model(&selected_target).to_string());
 
-        let orig_format = metadata.as_ref().and_then(|m| m.wire_format);
-        let wire_format = orig_format.unwrap_or(
-            self.configs_by_target
-                .get(&selected_target)
-                .map(|config| config.default_backend.wire_format())
-                .ok_or_else(|| LlmClientError::Configuration {
-                    message: format!("no backend configured for model {selected_target:?}"),
-                })?,
-        );
-        let backend = self
-            .backend_for(&selected_target, wire_format)
+        let caller_format = metadata.as_ref().and_then(|m| m.wire_format);
+        let config = self
+            .configs_by_target
+            .get(&selected_target)
             .ok_or_else(|| LlmClientError::Configuration {
-                message: format!(
-                    "model {selected_target:?} has no backend for format {wire_format}"
-                ),
+                message: format!("no backend configured for model {selected_target:?}"),
             })?;
+        let native = config
+            .other_backends
+            .iter()
+            .flatten()
+            .find(|backend| Some(backend.wire_format()) == caller_format);
+        let backend = match native {
+            Some(native) if self.server_has_endpoint(native).await => native,
+            _ => &config.default_backend,
+        };
+        let wire_format = backend.wire_format();
+        tracing::debug!(
+            model = %selected_target,
+            caller_format = caller_format.map(|format| format.to_string()).as_deref().unwrap_or(""),
+            upstream_format = %wire_format,
+            "selected upstream format"
+        );
 
         let http_response = self
             .send_encoded(
@@ -2101,25 +2167,150 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_model_format_errors()
+    async fn caller_format_without_a_backend_uses_the_default()
     -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
-        // "gpt" exists but only over OpenAI Chat; the request pins Anthropic.
-        let client = TranslatingLlmClient::new(&chat_map("https://example.test/v1"))?;
-        let Err(error) = client
+        // "gpt" exists only over OpenAI Chat; an Anthropic caller is translated to it.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_ok("translated")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = TranslatingLlmClient::new(&chat_map(&format!("{}/v1", server.uri())))?;
+        let response = client
             .call_rewrite_model(
                 request_with_wire_format("gpt", WireFormat::AnthropicMessages),
                 None,
             )
-            .await
-        else {
-            panic!("expected an error");
-        };
-        assert!(matches!(
-            error,
-            LlmClientError::Configuration { message }
-                if message.contains("gpt")
-                    && message.contains(&WireFormat::AnthropicMessages.to_string())
-        ));
+            .await?;
+        assert_eq!(
+            completion_text(&response.llm_response.into_agg().await?),
+            "translated"
+        );
+        Ok(())
+    }
+
+    fn chat_ok(text: &str) -> Value {
+        json!({
+            "id": "chatcmpl-1",
+            "model": "gpt",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        })
+    }
+
+    fn anthropic_ok(text: &str) -> Value {
+        json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "gpt",
+            "content": [{"type": "text", "text": text}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        })
+    }
+
+    // "gpt" defaults to Anthropic Messages and also has an OpenAI Chat backend on the same server.
+    fn anthropic_and_chat_map(base_url: &str) -> Vec<ModelConfig> {
+        vec![ModelConfig::new(
+            "gpt",
+            Backend::Anthropic(config(base_url)),
+            Some(vec![Backend::OpenAiChat(config(base_url))]),
+        )]
+    }
+
+    #[tokio::test]
+    async fn caller_format_goes_to_its_own_backend_when_the_server_has_it()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        use wiremock::matchers::body_json;
+        let server = MockServer::start().await;
+        // The probe: an empty object, rejected the way a real server rejects it.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({})))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_ok("native")))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_ok("translated")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client =
+            TranslatingLlmClient::new(&anthropic_and_chat_map(&format!("{}/v1", server.uri())))?;
+
+        // Two Chat calls share one probe; an Anthropic call uses the default backend.
+        for _ in 0..2 {
+            let response = client
+                .call_rewrite_model(
+                    request_with_wire_format("gpt", WireFormat::OpenAiChat),
+                    None,
+                )
+                .await?;
+            assert_eq!(
+                completion_text(&response.llm_response.into_agg().await?),
+                "native"
+            );
+        }
+        let response = client
+            .call_rewrite_model(
+                request_with_wire_format("gpt", WireFormat::AnthropicMessages),
+                None,
+            )
+            .await?;
+        assert_eq!(
+            completion_text(&response.llm_response.into_agg().await?),
+            "translated"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caller_format_is_translated_when_the_server_lacks_its_endpoint()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        // Only the probe reaches the missing endpoint; its answer is cached.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_ok("translated")))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client =
+            TranslatingLlmClient::new(&anthropic_and_chat_map(&format!("{}/v1", server.uri())))?;
+        for _ in 0..2 {
+            let response = client
+                .call_rewrite_model(
+                    request_with_wire_format("gpt", WireFormat::OpenAiChat),
+                    None,
+                )
+                .await?;
+            assert_eq!(
+                completion_text(&response.llm_response.into_agg().await?),
+                "translated"
+            );
+        }
         Ok(())
     }
 

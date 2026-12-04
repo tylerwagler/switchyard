@@ -211,8 +211,12 @@ The request/response are translated through the neutral IR, so the inbound shape
 you build and the backend's wire format are independent. Pointing a
 `WireFormat::AnthropicMessages` backend at an Anthropic endpoint while building
 requests with the same helpers works the same way. Set `request.metadata.wire_format`
-to select a non-default backend before calling `call_rewrite_model`. Register several
-formats under one model to serve it over more than one upstream API:
+to the caller's format before calling `call_rewrite_model`. When the model has a backend
+in that format and the server answers on its endpoint, the request goes there; otherwise
+it is translated for the model's default backend. The client checks a non-default
+endpoint by sending it an empty JSON object: 404, 405, 501 or no answer means the
+server lacks it. The answer is kept for a minute. Register several formats under one
+model to serve it over more than one upstream API:
 
 ```rust
 use switchyard_llm_client::{
