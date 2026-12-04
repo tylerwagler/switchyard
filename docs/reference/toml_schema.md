@@ -60,7 +60,7 @@ route reaches no upstream. A file without a `[targets]` table is rejected with
 
 | Key | Required | Default | Meaning |
 |---|:---:|---|---|
-| `format` | Yes | — | `openai_chat`, `openai_responses`, or `anthropic_messages`. |
+| `format` | Yes | — | `openai_chat`, `openai_responses`, or `anthropic_messages`, or a list of them for a server that speaks several. The first is the default. See below. |
 | `base_url` | Yes | — | Upstream base URL. |
 | `context_discovery` | No | unset | Set to `"llama_cpp"` to enable `/props` context discovery for VGR efficient targets. Disabled when unset. An explicit route `context_window` takes precedence. |
 | `api_key_env` | No | unset | Name of the environment variable holding the key. Omit to send no authentication. |
@@ -156,6 +156,27 @@ anthropic_body = "verbatim"
 
 Leave `anthropic_body` unset for Anthropic, Bedrock and other hosted providers.
 An unknown value is rejected when the server loads.
+
+A server that speaks more than one format can list them all. A request in a listed
+format goes to that format's endpoint unchanged, apart from the `model` field. A
+request in any other format is translated into the first one. The other settings
+apply to every listed format; `anthropic_body` affects only Anthropic requests.
+
+```toml
+[llm_clients.local]
+format = ["anthropic_messages", "openai_chat", "openai_responses"]
+base_url = "http://model-server.internal:8000/v1"
+anthropic_body = "verbatim"
+```
+
+End `base_url` with `/v1` so every endpoint resolves: `/v1/messages`,
+`/v1/chat/completions` and `/v1/responses`. Before sending a request to a format
+other than the first, Switchyard checks that the server has its endpoint by
+posting an empty JSON object to it. A 404, 405 or 501 status, or no answer,
+means the server lacks it; any other status means it has it. Requests in that
+format are then translated into the first format. The result is kept for one
+minute. A list may not repeat a format, and a client with `forward_auth` takes
+a single format.
 
 The TOML never contains the secret itself. `api_key_env` names a variable that
 must exist and be non-empty when the server loads.
