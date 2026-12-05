@@ -16,8 +16,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use switchyard_llm_client::{
     AnthropicBodyPolicy, AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES,
-    HttpBackendConfig, ModelConfig, OpenAiDecisionClient, ResponsesReasoningPolicy, SamplingPolicy,
-    SystemOneClient, TranslatingLlmClient,
+    HttpBackendConfig, MediaConfig, ModelConfig, OpenAiDecisionClient, ResponsesReasoningPolicy,
+    SamplingPolicy, SystemOneClient, TranslatingLlmClient,
 };
 use switchyard_protocol::{
     LlmClientError, ModelId, RoutedDecisionClient, RoutedLlmClient, WireFormat,
@@ -646,7 +646,7 @@ pub(crate) struct RouteConfig {
     pub(crate) id: ModelId,
     context_window: Option<u32>,
     tool_calling: Option<bool>,
-    reasoning: Option<bool>,
+    reasoning_levels: Option<Vec<String>>,
     vision: Option<bool>,
     display_name: Option<String>,
     description: Option<String>,
@@ -839,7 +839,21 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let id = take_required(&mut table, "id")?;
         let context_window = take_optional(&mut table, "context_window")?;
         let tool_calling = take_optional(&mut table, "tool_calling")?;
-        let reasoning = take_optional(&mut table, "reasoning")?;
+        if table.contains_key("reasoning") {
+            return Err(serde::de::Error::custom(
+                "`reasoning` was replaced by `reasoning_levels`; use a list of efforts, or [] to reject reasoning",
+            ));
+        }
+        let reasoning_levels: Option<Vec<String>> = take_optional(&mut table, "reasoning_levels")?;
+        if let Some(level) = reasoning_levels
+            .iter()
+            .flatten()
+            .find(|level| level.is_empty() || level.trim() != level.as_str())
+        {
+            return Err(serde::de::Error::custom(format!(
+                "invalid reasoning_levels value {level:?}: values must be non-empty with no surrounding whitespace"
+            )));
+        }
         let vision = take_optional(&mut table, "vision")?;
         let display_name = take_optional(&mut table, "display_name")?;
         let description = take_optional(&mut table, "description")?;
@@ -853,7 +867,7 @@ impl<'de> Deserialize<'de> for RouteConfig {
             id,
             context_window,
             tool_calling,
-            reasoning,
+            reasoning_levels,
             vision,
             display_name,
             description,
@@ -890,8 +904,9 @@ impl RouteConfig {
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             context_window: self.context_window,
-            tool_calling: self.tool_calling,
-            reasoning: self.reasoning,
+            // Tool calling is so essential to modern LLMs, we default to true
+            tool_calling: self.tool_calling.unwrap_or(true),
+            reasoning_levels: self.reasoning_levels.clone(),
             vision: self.vision,
         }
     }
@@ -1392,7 +1407,11 @@ impl DeploymentConfig {
                     config.role.clone(),
                 )
                 .with_attribution_strip(config.strip_attribution)
-                .with_infra(config.infra.clone());
+                .with_infra(config.infra.clone())
+                .with_classifier_mode(match &config.algorithm {
+                    AlgorithmSpec::LlmClassifier { config, .. } => Some(config.classifier_mode()),
+                    _ => None,
+                });
             if let Some(eligibility) = &config.eligibility {
                 let policy = EligibilityPolicy::new(
                     eligibility.require_explicit_requirements,
@@ -1782,17 +1801,19 @@ impl DeploymentConfig {
                 .others()
                 .map(backend)
                 .collect::<RunnerResult<Vec<_>>>()?;
-            model_configs.push(
-                ModelConfig::new(
-                    target_name.as_str(),
-                    backend(client_config.format.primary())?,
-                    (!other_backends.is_empty()).then_some(other_backends),
-                )
-                .with_responses_reasoning(client_config.responses_reasoning.unwrap_or_default())
-                .with_sampling(client_config.sampling)
-                .with_anthropic_body(client_config.anthropic_body)
-                .with_provider_model(target.id.clone()),
-            );
+            let mut model_config = ModelConfig::new(
+                target_name.as_str(),
+                backend(client_config.format.primary())?,
+                (!other_backends.is_empty()).then_some(other_backends),
+            )
+            .with_responses_reasoning(client_config.responses_reasoning.unwrap_or_default())
+            .with_sampling(client_config.sampling)
+            .with_anthropic_body(client_config.anthropic_body)
+            .with_provider_model(target.id.clone());
+            if let Some(media) = &target.media {
+                model_config = model_config.with_media(media.clone());
+            }
+            model_configs.push(model_config);
         }
 
         let mut clients = BTreeMap::new();
@@ -2221,6 +2242,8 @@ struct TargetConfig {
     system_prompt: Option<String>,
     /// Reasoning effort forced on every request to this target, replacing the caller's value.
     reasoning_effort: Option<String>,
+    /// Media preparation for every outgoing call to this target.
+    media: Option<MediaConfig>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -2410,7 +2433,7 @@ type = "random"
 id = "switchyard/random"
 context_window = 128000
 tool_calling = true
-reasoning = false
+reasoning_levels = ["low", "high"]
 targets = ["fast", "strong"]
 weights = [1.0, 2.0]
 seed = 7
@@ -2421,8 +2444,36 @@ seed = 7
         assert_eq!(route.id, "switchyard/random");
         assert_eq!(route.context_window, Some(128_000));
         assert_eq!(route.tool_calling, Some(true));
-        assert_eq!(route.reasoning, Some(false));
+        assert_eq!(
+            route.reasoning_levels.as_deref(),
+            Some(["low".to_string(), "high".to_string()].as_slice())
+        );
         assert_eq!(route.algorithm.routing_target_names(), ["fast", "strong"]);
+
+        let default_route: RouteConfig = toml::from_str(
+            r#"
+type = "passthrough"
+id = "switchyard/default"
+target = "fast"
+"#,
+        )
+        .expect("route without reasoning_levels should deserialize");
+        assert_eq!(default_route.reasoning_levels, None);
+
+        for (field, message) in [
+            ("reasoning = true", "replaced by `reasoning_levels`"),
+            (
+                "reasoning_levels = [\" high\"]",
+                "invalid reasoning_levels value",
+            ),
+        ] {
+            let Err(error) = toml::from_str::<RouteConfig>(&format!(
+                "type = \"passthrough\"\nid = \"r\"\ntarget = \"fast\"\n{field}\n"
+            )) else {
+                panic!("{field} should be rejected");
+            };
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[test]
@@ -3292,6 +3343,21 @@ task_typing = false
         Ok(())
     }
 
+    /// Reject an invalid image budget or a mode that never consumes it.
+    #[test]
+    fn rejects_invalid_judge_image_limits() {
+        let negative = VALID_CONFIG.replace(
+            "base_threshold = 0.5",
+            "base_threshold = 0.5\njudge_max_images = -1",
+        );
+        assert!(Runner::from_toml(&negative).is_err());
+        let escalation = VALID_CONFIG.replace(
+            "base_threshold = 0.5",
+            "mode = \"escalation\"\nescalation = { confirmations = 1 }\njudge_max_images = 1",
+        );
+        assert!(error_message(&escalation).contains("mode escalation cannot use judge_max_images"));
+    }
+
     fn with_subagent_llm_classifier(config: &str, route: &str, extra: &str) -> String {
         let mut configured = config.to_string();
         configured.push_str(&format!("\n[routes.{route}.subagents]\n"));
@@ -3530,7 +3596,7 @@ target = "judge"
     }
 
     #[test]
-    fn composite_custom_judge_builds_and_rejects_capability_settings() -> RunnerResult<()> {
+    fn composite_custom_judge_validates_settings() -> RunnerResult<()> {
         let source = composite_config().replace(
             "base_threshold = 0.5\nclassify_trigger",
             r#"mode = "custom"
@@ -3540,9 +3606,10 @@ policy = { type = "target_selector", selector = "/decision/target" }
 classify_trigger"#,
         );
         runner_from_toml(&source)?;
-        runner_from_toml(
-            &source.replace("mode = \"custom\"", "mode = \"custom\"\nfail_open = true"),
-        )?;
+        runner_from_toml(&source.replace(
+            "mode = \"custom\"",
+            "mode = \"custom\"\nfail_open = true\njudge_deadline_ms = 25",
+        ))?;
         for (setting, expected) in [
             (
                 "base_threshold = 0.5",
@@ -3551,6 +3618,10 @@ classify_trigger"#,
             (
                 "fail_open = false",
                 "composite custom classifiers always fail open",
+            ),
+            (
+                "judge_deadline_ms = 0",
+                "judge_deadline_ms must be at least 1",
             ),
         ] {
             let invalid = source.replace(
@@ -3768,6 +3839,35 @@ classify_trigger"#,
             error_message(&minimal)
         );
         Ok(())
+    }
+
+    #[test]
+    fn target_media_config_is_validated_per_target() {
+        let target = "[targets.strong]\nid = \"strong/model\"\nllm_client = \"responses\"";
+        let valid = VALID_CONFIG.replace(target, &format!("{target}\nmedia = {{ video = \"frames\", video_max_frames = 2, frame_max_edge = 384 }}"));
+        let result = runner_from_toml(&valid);
+        if !cfg!(feature = "media") {
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("require the `media` Cargo feature")
+            );
+            return;
+        }
+        result.unwrap();
+        let error = error_message(&valid.replace("video_max_frames = 2", "video_max_frames = 0"));
+        assert!(error.contains("target strong"));
+        assert!(error.contains("invalid media limits"));
+        assert!(
+            error_message(&valid.replace("video = \"frames\"", "video = \"video_url\""))
+                .contains("require an openai_chat")
+        );
+        let distinct = format!(
+            "{valid}\n[targets.duplicate]\nid = \"strong/model\"\nllm_client = \"responses\"\nmedia = {{ video = \"frames\", video_max_frames = 1 }}\n"
+        );
+        assert!(runner_from_toml(&distinct).is_ok());
     }
 
     #[test]
@@ -4811,7 +4911,7 @@ advisor_target = "advisor"
                 "fail_open = false\n",
                 "context_window = 200000\n",
                 "tool_calling = true\n",
-                "reasoning = true",
+                "reasoning_levels = [\"low\", \"high\"]",
             ),
         );
         runner_from_toml(&tuned)?;

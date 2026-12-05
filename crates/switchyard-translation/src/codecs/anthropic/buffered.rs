@@ -11,6 +11,7 @@ use crate::codecs::common::{
     decode_temperature, encode_verbatim_sampling, is_anthropic_request, is_known_role_name,
     provider_extensions, scale_temperature, text_from_blocks,
 };
+use crate::codecs::media::{image_part, split_base64_data_uri};
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::decode_openai_schema_enforcement;
 use crate::codecs::{
@@ -853,6 +854,9 @@ fn decode_anthropic_content_block(
         Some("image") => vec![ContentBlock::Image {
             source: ImageSource::Raw(Value::Object(block.clone())),
         }],
+        Some("video") => vec![ContentBlock::Video {
+            source: crate::codecs::media::decode_video_source(block),
+        }],
         Some("input_image") | Some("image_url") => decode_image_source(block)
             .map(|source| vec![ContentBlock::Image { source }])
             .unwrap_or_default(),
@@ -1080,7 +1084,7 @@ fn encode_anthropic_content_with_policy(
 ) -> Result<Vec<Value>> {
     let mut blocks = Vec::new();
     for block in content {
-        crate::codecs::openai_media::validate_media(block, WireFormat::AnthropicMessages)?;
+        crate::codecs::media::validate_media(block, WireFormat::AnthropicMessages)?;
         match block {
             ContentBlock::Unknown { provider, raw } => {
                 reject_responses_native_input_item(provider, raw, WireFormat::AnthropicMessages)?;
@@ -1158,7 +1162,7 @@ fn encode_anthropic_content(content: &[ContentBlock]) -> Result<(Vec<Value>, Opt
     let mut blocks = Vec::new();
     let mut refusal = None::<String>;
     for block in content {
-        crate::codecs::openai_media::validate_media(block, WireFormat::AnthropicMessages)?;
+        crate::codecs::media::validate_media(block, WireFormat::AnthropicMessages)?;
         if let ContentBlock::Refusal { text } = block {
             refusal.get_or_insert_with(String::new).push_str(text);
         } else {
@@ -1235,13 +1239,7 @@ fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
             vec![item]
         }
         ContentBlock::Image { source } => vec![match source {
-            ImageSource::Url { url, .. } => match split_base64_data_uri(url) {
-                Some((media_type, data)) => json!({
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": media_type, "data": data},
-                }),
-                None => json!({"type": "image", "source": {"type": "url", "url": url}}),
-            },
+            ImageSource::Url { url, .. } => image_part(WireFormat::AnthropicMessages, url, None),
             ImageSource::Base64 { media_type, data } => json!({
                 "type": "image",
                 "source": {
@@ -1330,22 +1328,6 @@ fn document_media_type(filename: Option<&str>) -> &'static str {
     }
 }
 
-// Splits `data:<media type>[;<parameter>...];base64,<payload>`, the form OpenAI-compatible
-// clients use for inline images. A percent-encoded payload has to be decoded before it is
-// base64, and a data URI with no media type leaves Anthropic's `media_type` with nothing to
-// carry, so both keep the handling they had before and are relayed as-is.
-fn split_base64_data_uri(url: &str) -> Option<(&str, &str)> {
-    let (metadata, data) = url.strip_prefix("data:")?.split_once(',')?;
-    let parameters = metadata.strip_suffix(";base64")?;
-    let media_type = parameters
-        .split_once(';')
-        .map_or(parameters, |(media_type, _)| media_type);
-    if media_type.is_empty() || data.contains('%') {
-        return None;
-    }
-    Some((media_type, data))
-}
-
 // Anthropic requires `tool_use.input` to be object-shaped, while OpenAI and
 // Responses commonly carry function-call arguments as JSON strings.
 fn anthropic_tool_input(arguments: &Value) -> Value {
@@ -1429,6 +1411,7 @@ fn decode_anthropic_usage(value: Option<&Value>) -> Usage {
     let output_tokens = value.get("output_tokens").and_then(Value::as_u64);
     Usage {
         provider_cost: crate::codecs::common::provider_cost(value),
+        cost_details: crate::codecs::common::cost_details(value),
         input_tokens,
         cache: crate::codecs::common::cache_usage_details(
             value,

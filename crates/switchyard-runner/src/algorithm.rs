@@ -116,6 +116,7 @@ struct CapabilityClassifierRouteConfig {
     classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
     recent_turn_window: Option<usize>,
+    judge_max_images: Option<usize>,
 }
 
 impl CapabilityClassifierRouteConfig {
@@ -138,6 +139,7 @@ impl CapabilityClassifierRouteConfig {
             classify_trigger: self.classify_trigger,
             message_hash_fallback: self.message_hash_fallback,
             recent_turn_window: self.recent_turn_window,
+            judge_max_images: self.judge_max_images,
         }
     }
 }
@@ -170,6 +172,7 @@ struct CustomClassifierRouteConfig {
     classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
     recent_turn_window: Option<usize>,
+    judge_max_images: Option<usize>,
     max_output_tokens: u64,
     judge_deadline_ms: Option<u64>,
 }
@@ -311,6 +314,9 @@ pub struct LlmClassifierRouteConfig {
     /// How many trailing turns the judge sees. Unset shows it the opening task
     /// and the latest user follow-up only.
     pub recent_turn_window: Option<usize>,
+    /// Image cap for the latest user instruction message; zero omits its images from the judge.
+    #[serde(default)]
+    pub judge_max_images: Option<usize>,
     /// Replaces the packaged judge prompt. Required in custom mode.
     pub prompt: Option<String>,
     /// How the judge is asked for structured output. Use `json_object` when the
@@ -418,6 +424,12 @@ pub enum AlgorithmSpec {
         efficient_target: String,
         #[serde(default)]
         capable_first_threshold: f64,
+        /// Enables the switch-cost check on this standalone Stage route.
+        #[serde(default)]
+        cache_aware: bool,
+        /// Maximum extra cost as a fraction of the destination's estimated bill.
+        #[serde(default)]
+        max_switch_cost_overhead: Option<f64>,
         #[serde(flatten)]
         settings: StageSettingsConfig,
         /// Tier to use when the signals are not confident.
@@ -622,6 +634,9 @@ pub struct StageClassifierConfig {
     /// and the latest user follow-up only.
     #[serde(default)]
     pub recent_turn_window: Option<usize>,
+    /// Image cap for the latest user instruction message; zero omits its images from the judge.
+    #[serde(default)]
+    pub judge_max_images: Option<usize>,
     /// Replaces the packaged judge prompt.
     #[serde(default)]
     pub prompt: Option<String>,
@@ -802,6 +817,7 @@ impl StageClassifierConfig {
             classify_trigger: self.classify_trigger,
             message_hash_fallback: self.message_hash_fallback,
             recent_turn_window: self.recent_turn_window,
+            judge_max_images: self.judge_max_images,
             prompt: self.prompt.clone(),
             response_format_type: self.response_format_type,
             max_output_tokens: self.max_output_tokens,
@@ -870,7 +886,9 @@ impl StageClassifierConfig {
         config.classify_trigger = self.classify_trigger;
         config.message_hash_fallback = self.message_hash_fallback;
         config.recent_turn_window = self.recent_turn_window;
+        config.judge_max_images = self.judge_max_images;
         config.max_output_tokens = self.max_output_tokens;
+        config.judge_deadline_ms = self.judge_deadline_ms;
         Ok(config)
     }
 }
@@ -1424,7 +1442,7 @@ fn subagent_runtime_model_names(
     }
 }
 impl LlmClassifierRouteConfig {
-    fn classifier_mode(&self) -> ClassifierMode {
+    pub(crate) fn classifier_mode(&self) -> ClassifierMode {
         let default = if self.escalation.is_some() {
             ClassifierMode::Escalation
         } else {
@@ -1449,6 +1467,7 @@ impl LlmClassifierRouteConfig {
             classify_trigger,
             message_hash_fallback,
             recent_turn_window,
+            judge_max_images,
             prompt,
             response_format_type,
             max_output_tokens,
@@ -1547,10 +1566,18 @@ impl LlmClassifierRouteConfig {
                         classify_trigger: *classify_trigger,
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
+                        judge_max_images: *judge_max_images,
                     },
                 ))
             }
             ClassifierMode::Escalation => {
+                if judge_max_images.is_some() {
+                    return Err(classifier_field_error(
+                        route_name,
+                        "judge_max_images",
+                        "escalation",
+                    ));
+                }
                 reject_custom_fields(
                     route_name,
                     "escalation",
@@ -1635,6 +1662,7 @@ impl LlmClassifierRouteConfig {
                         classify_trigger: *classify_trigger,
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
+                        judge_max_images: *judge_max_images,
                         max_output_tokens: *max_output_tokens,
                         judge_deadline_ms: *judge_deadline_ms,
                     },
@@ -1654,6 +1682,7 @@ impl LlmClassifierRouteConfig {
                     || *response_format_type != ClassifierResponseFormat::JsonSchema
                     || *max_output_tokens != default_classifier_max_output_tokens()
                     || judge_deadline_ms.is_some()
+                    || judge_max_images.is_some()
                 {
                     return Err(AlgorithmConfigError::new(format!(
                         "llm_classifier route {route_name} mode direct cannot use capability, escalation, or LLM judge fields"
@@ -1785,6 +1814,7 @@ fn build_subagent_router_config(
                 config.policy.into_libsy(),
             );
             classifier_config.recent_turn_window = config.recent_turn_window;
+            classifier_config.judge_max_images = config.judge_max_images;
             classifier_config.max_output_tokens = config.max_output_tokens;
             classifier_config.judge_deadline_ms = config.judge_deadline_ms;
             let classifier = Arc::new(
@@ -1914,6 +1944,7 @@ fn build_algorithm(
                     classifier_config.classify_trigger = config.classify_trigger;
                     classifier_config.message_hash_fallback = config.message_hash_fallback;
                     classifier_config.recent_turn_window = config.recent_turn_window;
+                    classifier_config.judge_max_images = config.judge_max_images;
                     classifier_config.max_output_tokens = config.max_output_tokens;
                     classifier_config.judge_deadline_ms = config.judge_deadline_ms;
                     LlmTaskClassifier::new(LlmClassifierConfig::Custom {
@@ -1942,6 +1973,8 @@ fn build_algorithm(
             capable_target,
             efficient_target,
             capable_first_threshold,
+            cache_aware,
+            max_switch_cost_overhead,
             settings,
             picker,
             classifier,
@@ -1960,6 +1993,10 @@ fn build_algorithm(
                 ))
             })?;
             let mut config = settings.stage_config(settings, *picker, threshold);
+            config.cache_aware = *cache_aware;
+            if let Some(limit) = max_switch_cost_overhead {
+                config.max_switch_cost_overhead = *limit;
+            }
             config.capable_first_threshold = *capable_first_threshold;
             // The judge is called through its own target, so it is not a routing
             // destination and stays out of the tier pair.

@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response as AxumResponse};
 use opentelemetry::{KeyValue, global};
@@ -36,9 +36,9 @@ use serde_json::{Value, json};
 use switchyard_runner::{ResolvedCache, ResolvedRerank, ResolvedWebSearch};
 use switchyard_translation::{LlmStreamError, RawEventStream, WireFormat};
 
-use crate::ServerState;
 use crate::safeguards::{Answer, add_to_message, add_to_stream};
 use crate::sse::frame_stream;
+use crate::{ActiveDeployment, ServerState};
 
 /// Search-instruction sentence shapes the client prepends to the query.
 const QUERY_PREFIXES: &[&str] = &[
@@ -703,9 +703,10 @@ async fn ranked_results(
 /// is not enabled, 400 without a query, 502 when the search itself fails.
 pub(crate) async fn searxng_compat(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     Query(params): Query<HashMap<String, String>>,
 ) -> AxumResponse {
-    let Some(settings) = state.web_search_config() else {
+    let Some(settings) = deployment.runner.web_search() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "hosted web search is not enabled on this gateway" })),
@@ -773,6 +774,7 @@ pub(crate) async fn searxng_compat(
 /// answer, Claude Code drops the session to local classification.
 pub(crate) async fn maybe_short_circuit(
     state: &ServerState,
+    deployment: &ActiveDeployment,
     wire_format: WireFormat,
     body: &Value,
     safeguards: &mut Option<Answer>,
@@ -780,8 +782,8 @@ pub(crate) async fn maybe_short_circuit(
     if wire_format != WireFormat::AnthropicMessages || !is_dedicated_web_search(body) {
         return None;
     }
-    // `state.web_search_config()` is only present when web search is resolved+enabled.
-    let settings = state.web_search_config()?;
+    // The runner has web-search settings only when web search is resolved+enabled.
+    let settings = deployment.runner.web_search()?;
     let started = Instant::now();
     // The response echoes the requested model. Anthropic Messages requires
     // `model`, so a request without one is already malformed; an empty string
@@ -815,7 +817,7 @@ pub(crate) async fn maybe_short_circuit(
             frame_stream(
                 events,
                 WireFormat::AnthropicMessages,
-                state.redactor.clone(),
+                deployment.redactor.clone(),
             )
             .into_response(),
         )

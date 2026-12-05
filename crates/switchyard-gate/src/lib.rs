@@ -260,9 +260,7 @@ fn refuse_body(mut parts: http::response::Parts) -> Response {
     Response::from_parts(parts, Body::empty())
 }
 
-/// The model list without unlisted roles or models `visible` rejects for this caller, with
-/// each model's `display_name` also sent as `name` (the field OpenAI-style clients such as
-/// Open WebUI show; they ignore `display_name`) unless the model already has a `name`.
+/// The model list without unlisted roles or models `visible` rejects for this caller.
 /// `None` when `bytes` is not a model list.
 fn shape_model_list(bytes: &[u8], visible: impl Fn(&str) -> bool) -> Option<Vec<u8>> {
     let mut list: serde_json::Value = serde_json::from_slice(bytes).ok()?;
@@ -278,21 +276,6 @@ fn shape_model_list(bytes: &[u8], visible: impl Fn(&str) -> bool) -> Option<Vec<
             .is_some_and(|id| !visible(id));
         !unlisted_role && !hidden
     });
-    for model in data.iter_mut() {
-        let Some(model) = model.as_object_mut() else {
-            continue;
-        };
-        if model.contains_key("name") {
-            continue;
-        }
-        if let Some(display) = model
-            .get("display_name")
-            .and_then(serde_json::Value::as_str)
-        {
-            let display = display.to_string();
-            model.insert("name".to_string(), serde_json::Value::String(display));
-        }
-    }
     // The server filled these from every route, so they would name the models removed above.
     let ids: Vec<serde_json::Value> = data.iter().filter_map(|m| m.get("id").cloned()).collect();
     let list_object = list.as_object_mut()?;
@@ -581,21 +564,6 @@ mod tests {
     fn model_list_filter_ignores_other_bodies() {
         assert!(shape_model_list(b"not json", |_| true).is_none());
         assert!(shape_model_list(br#"{"error": "x"}"#, |_| true).is_none());
-    }
-
-    #[test]
-    fn model_list_sends_display_name_as_name() {
-        let list = json!({"object": "list", "data": [
-            {"id": "qwen", "role": "main", "display_name": "Qwen 3.8 Flash-Next"},
-            {"id": "named", "display_name": "Pretty", "name": "Already named"},
-            {"id": "plain"},
-        ]});
-        let out = shape_model_list(&serde_json::to_vec(&list).unwrap(), |_| true).unwrap();
-        let out: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(out["data"][0]["name"], "Qwen 3.8 Flash-Next");
-        assert_eq!(out["data"][0]["display_name"], "Qwen 3.8 Flash-Next");
-        assert_eq!(out["data"][1]["name"], "Already named");
-        assert!(out["data"][2].get("name").is_none());
     }
 
     #[tokio::test]

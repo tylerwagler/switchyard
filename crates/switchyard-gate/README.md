@@ -24,6 +24,12 @@ switchyard-gate --config switchyard.toml --port 4000
 | `--valkey-url URL` | `GATE_VALKEY_URL` | required | Valkey URL for counters and the usage stream. |
 | `--dry-run` | | off | Check the config, print the served models, and exit. Does not connect to Postgres or Valkey. |
 
+`SIGHUP` reloads the `--config` file. New requests use the new routes and the new
+`[web_search]`, `[embeddings.*]`, `[rerank.*]`, `[parse.*]`, `[search.*]` and `[safeguards]`
+sections. Requests already running finish on the configuration they started with. A file
+that fails to load changes nothing. The `--access` file is read at startup only: restart
+the gate to change it.
+
 ## How a client authenticates
 
 Send the key in `Authorization: Bearer <key>` or in `x-api-key: <key>`. The gate

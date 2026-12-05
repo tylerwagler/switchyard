@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use libsy::RoutingOutcome;
 use serde_json::Value;
+use switchyard_costs::Pricing;
 use switchyard_llm_client::TranslatingLlmClient;
 use switchyard_protocol::{ModelId, WireFormat};
 
@@ -20,6 +21,7 @@ use crate::{
 };
 
 /// Immutable named route table.
+#[derive(Clone)]
 pub struct Runner {
     routes: Vec<(ModelId, Route)>,
     /// Route serving models that match no route id. Without it an unrecognized
@@ -77,6 +79,7 @@ pub struct DecisionTarget {
     pub reasoning_effort: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ModelPropertiesProbe {
     pub(crate) model: ModelId,
     pub(crate) format: WireFormat,
@@ -257,12 +260,19 @@ impl Runner {
         self.default_route.as_ref()
     }
 
+    /// Shares the deployment's rate table with its routing algorithms.
+    pub fn set_pricing(&mut self, pricing: Arc<Pricing>) {
+        for (_, route) in &mut self.routes {
+            route.set_pricing(Arc::clone(&pricing));
+        }
+    }
+
     /// Iterates over configured routes in caller-provided order.
     pub fn models(&self) -> impl Iterator<Item = ModelInfo<'_>> {
         self.routes.iter().map(|(id, route)| ModelInfo {
             id,
             algorithm: route.algorithm_name(),
-            capabilities: route.capabilities(),
+            capabilities: route.capabilities().clone(),
             display_name: route.display_name(),
             description: route.description(),
             role: route.role(),
