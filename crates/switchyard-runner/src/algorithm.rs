@@ -16,8 +16,8 @@ use libsy::{
     DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig, EscalationJudgeConfig,
     GateTrigger, HandoffNoteConfig, LlmCapabilityConfig, LlmClassifierConfig, LlmFallback,
     LlmTaskClassifier, Noop, Passthrough, PickerMode, Random, RuntimeModels, StageRouter,
-    StageRouterConfig, SubagentRouter, SubagentRouterConfig, TaskClassifierConfig, ToolSemantics,
-    Vgr, VgrConfig,
+    StageRouterConfig, Sticky, SubagentRouter, SubagentRouterConfig, TaskClassifierConfig,
+    ToolSemantics, Vgr, VgrConfig,
 };
 use serde::Deserialize;
 use strum_macros::IntoStaticStr;
@@ -403,6 +403,12 @@ pub enum AlgorithmSpec {
         weights: Option<Vec<f64>>,
         /// Makes the sequence of choices repeatable.
         seed: Option<u64>,
+    },
+    /// Keeps each session on one of several targets that serve the same model; the
+    /// other targets are its fallbacks.
+    Sticky {
+        /// Target names to choose from.
+        targets: Vec<String>,
     },
     /// Sends every request to one target.
     Passthrough {
@@ -1069,7 +1075,9 @@ impl AlgorithmSpec {
     pub fn routing_target_names(&self) -> Vec<&str> {
         match self {
             Self::Noop { .. } => Vec::new(),
-            Self::Random { targets, .. } => targets.iter().map(String::as_str).collect(),
+            Self::Random { targets, .. } | Self::Sticky { targets } => {
+                targets.iter().map(String::as_str).collect()
+            }
             Self::Passthrough {
                 target, subagents, ..
             } => {
@@ -1210,7 +1218,9 @@ impl AlgorithmSpec {
     fn runtime_model_names(&self, route_name: &str) -> AlgorithmResult<RuntimeModelNames> {
         let parent = match self {
             Self::Noop { .. } => HashMap::new(),
-            Self::Random { targets, .. } | Self::PrefillRouter { targets, .. } => {
+            Self::Random { targets, .. }
+            | Self::Sticky { targets }
+            | Self::PrefillRouter { targets, .. } => {
                 category_models([(Category::Any, targets.clone())])
             }
             Self::Passthrough { target, .. } => {
@@ -1341,6 +1351,7 @@ impl AlgorithmSpec {
             )),
             Self::Noop { .. }
             | Self::Random { .. }
+            | Self::Sticky { .. }
             | Self::Passthrough { .. }
             | Self::LlmClassifier { .. }
             | Self::StageRouter { .. }
@@ -1897,6 +1908,20 @@ fn build_algorithm(
                 )
             })?;
             Ok(Arc::new(algorithm))
+        }
+        AlgorithmSpec::Sticky { targets: names } => {
+            let mut seen = BTreeSet::new();
+            if let Some(duplicate) = names.iter().find(|name| !seen.insert(*name)) {
+                return Err(AlgorithmConfigError::new(format!(
+                    "sticky route {route_name}: targets must be unique, {duplicate} is repeated"
+                )));
+            }
+            if names.is_empty() {
+                return Err(AlgorithmConfigError::new(format!(
+                    "sticky route {route_name}: targets must not be empty"
+                )));
+            }
+            Ok(Arc::new(Sticky::new()))
         }
         AlgorithmSpec::Passthrough { subagents, .. } => {
             let algorithm = Passthrough;

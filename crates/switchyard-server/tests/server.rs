@@ -8473,3 +8473,187 @@ efficient_supports_attachments = {enabled}
     }
     Ok(())
 }
+
+/// A model server that lists one model, which the test can change, and answers chat
+/// completions with its own name.
+struct ModelBox {
+    url: String,
+    served: Arc<std::sync::Mutex<String>>,
+    task: JoinHandle<()>,
+}
+
+impl ModelBox {
+    async fn start(name: &'static str, model: &str) -> TestResult<Self> {
+        let served = Arc::new(std::sync::Mutex::new(model.to_string()));
+        let listed = Arc::clone(&served);
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || {
+                    let id = listed.lock().expect("served").clone();
+                    async move {
+                        Json(json!({"data": [{
+                            "id": id,
+                            "name": id.to_uppercase(),
+                            "context_length": 5000,
+                        }]}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || async move {
+                    Json(json!({
+                        "id": "c", "object": "chat.completion", "created": 0, "model": name,
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": name},
+                        }],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/v1", listener.local_addr()?);
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(Self { url, served, task })
+    }
+
+    fn serve(&self, model: &str) {
+        *self.served.lock().expect("served") = model.to_string();
+    }
+}
+
+// Discovered routes follow what their endpoints serve: one route per served model, one
+// pooled route when two endpoints serve the same model, and the last served model for an
+// endpoint that stops answering.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovered_routes_follow_the_models_their_endpoints_serve() -> TestResult {
+    let box_a = ModelBox::start("box-a", "model-x").await?;
+    let box_b = ModelBox::start("box-b", "model-y").await?;
+    let dir = tempfile::tempdir()?;
+    let state_file = dir.path().join("seen.json");
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+schema_version = 1
+default_route = "a"
+
+[discovery]
+state_file = "{state_file}"
+
+[llm_clients.a]
+format = "openai_chat"
+base_url = "{a}"
+max_retries = 0
+failure_cooldown_ms = 0
+
+[llm_clients.b]
+format = "openai_chat"
+base_url = "{b}"
+max_retries = 0
+failure_cooldown_ms = 0
+
+[targets.a]
+llm_client = "a"
+discover = true
+
+[targets.b]
+llm_client = "b"
+discover = true
+
+[discovered_routes.a]
+target = "a"
+role = "main"
+description = "{{name}} on box A"
+
+[discovered_routes.b]
+target = "b"
+role = "small"
+"#,
+            state_file = state_file.display(),
+            a = box_a.url,
+            b = box_b.url,
+        ),
+    )?;
+    let state = load_server_state(&path)?;
+    let app = build_switchyard_router(state.clone());
+    let chat_models = |body: Value| -> Vec<Value> {
+        body["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| {
+                entry["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("model-"))
+            })
+            .cloned()
+            .collect()
+    };
+    let answer = |model: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = send(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                Some(json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})),
+            )
+            .await?;
+            assert_eq!(response.status, StatusCode::OK, "{model}");
+            let body = response.json()?;
+            TestResult::Ok(
+                body["choices"][0]["message"]["content"]
+                    .as_str()
+                    .map(str::to_string),
+            )
+        }
+    };
+
+    let models = chat_models(send(&app, "GET", "/v1/models", None).await?.json()?);
+    assert_eq!(models.len(), 2, "{models:?}");
+    assert_eq!(models[0]["id"], "model-x");
+    assert_eq!(models[0]["name"], "MODEL-X");
+    assert_eq!(models[0]["role"], "main");
+    assert_eq!(models[0]["description"], "MODEL-X on box A");
+    assert_eq!(models[0]["context_length"], 5000);
+    assert_eq!(models[1]["id"], "model-y");
+    assert_eq!(models[1]["role"], "small");
+    assert_eq!(answer("model-y").await?.as_deref(), Some("box-b"));
+
+    // Box B changes to the model box A serves: the two become one model.
+    box_b.serve("model-x");
+    state.refresh_discovered().await?;
+    let models = chat_models(send(&app, "GET", "/v1/models", None).await?.json()?);
+    assert_eq!(models.len(), 1, "{models:?}");
+    assert_eq!(models[0]["id"], "model-x");
+    assert_eq!(models[0]["role"], "main");
+    assert!(answer("model-x").await?.is_some());
+    // A client still asking for the old model reaches the default route.
+    assert!(answer("model-y").await?.is_some());
+
+    // Box A stops answering: the model stays listed and box B serves it.
+    box_a.task.abort();
+    let _ = box_a.task.await;
+    state.refresh_discovered().await?;
+    let models = chat_models(send(&app, "GET", "/v1/models", None).await?.json()?);
+    assert_eq!(models.len(), 1, "{models:?}");
+    for _ in 0..4 {
+        assert_eq!(answer("model-x").await?.as_deref(), Some("box-b"));
+    }
+
+    // A restarted server starts from the models it last saw.
+    box_b.task.abort();
+    let _ = box_b.task.await;
+    let restarted = build_switchyard_router(load_server_state(&path)?);
+    let models = chat_models(send(&restarted, "GET", "/v1/models", None).await?.json()?);
+    assert_eq!(models.len(), 1, "{models:?}");
+    assert_eq!(models[0]["id"], "model-x");
+    Ok(())
+}

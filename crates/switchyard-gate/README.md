@@ -30,6 +30,10 @@ sections. Requests already running finish on the configuration they started with
 that fails to load changes nothing. The `--access` file is read at startup only: restart
 the gate to change it.
 
+Routes for [discovered models](../../docs/reference/toml_schema.md#discovered-models)
+change on their own as the endpoints change what they serve. Access rules name fixed route
+IDs, so a discovered route is open to every active key.
+
 ## How a client authenticates
 
 Send the key in `Authorization: Bearer <key>` or in `x-api-key: <key>`. The gate

@@ -16,6 +16,7 @@ pub mod noop;
 pub mod passthrough;
 pub mod rand;
 pub mod stage;
+pub mod sticky;
 pub mod subagent;
 pub mod vgr;
 

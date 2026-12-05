@@ -44,6 +44,7 @@ quality, see [Examples](../tuning/examples.md).
 | [Verification-Gated](vgr_routing.md) | `vgr` | An efficient model drafts. Verified answers stay on the efficient tier, and everything else goes to the capable model. |
 | [Prefill](prefill_routing.md) | `prefill_router` | A classifier you train on the prompt's hidden states picks the target. Experimental: Switchyard supplies no checkpoint, exporter, or encoder assets. |
 | [Random](random_routing.md) | `random` | A fixed traffic split. |
+| Sticky | `sticky` | Several targets that serve the same model: each session stays on one, and the others are its fallbacks. `targets = [...]` is its only setting. |
 | [Fixed](#direct-model-routes) | `passthrough` | One target, no decision. |
 | [Sub-agent](subagent_routing.md) | `subagents` table | A separate policy for delegated sub-agent work on `passthrough`, `stage_router`, and `composite` routes. |
 

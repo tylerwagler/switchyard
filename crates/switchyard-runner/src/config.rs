@@ -38,7 +38,8 @@ const MAX_CONFIGURED_RETRIES: u32 = 10;
 /// This function returns a deployment's declared credential variable names without reading their values.
 /// It parses the deployment and checks its schema version before returning names from LLM and decision clients.
 pub fn api_key_variables(source: &str) -> Result<BTreeSet<String>, RunnerError> {
-    let config: DeploymentConfig = toml::from_str(source).map_err(|_| {
+    let source = crate::discovery::resolve(source, &crate::Discovered::new())?;
+    let config: DeploymentConfig = toml::from_str(&source).map_err(|_| {
         RunnerError::configuration(
             "Could not parse the server config to read credential references.",
         )
@@ -103,7 +104,8 @@ pub struct TargetModel {
 /// This function lists each route's targets without building clients or reading credentials.
 /// It returns the same parse error the server reports for a config that does not match the schema.
 pub fn route_targets(source: &str) -> Result<Vec<RouteTargets>, RunnerError> {
-    let config: DeploymentConfig = toml::from_str(source).map_err(|error| {
+    let source = crate::discovery::resolve(source, &crate::Discovered::new())?;
+    let config: DeploymentConfig = toml::from_str(&source).map_err(|error| {
         RunnerError::configuration_source(format!("failed to parse TOML: {error}"), error)
     })?;
     config.check_schema_version()?;
@@ -122,7 +124,10 @@ pub fn route_targets(source: &str) -> Result<Vec<RouteTargets>, RunnerError> {
 
 type RunnerResult<T> = Result<T, RunnerError>;
 
-pub(crate) fn load_runner(path: impl AsRef<Path>) -> RunnerResult<Runner> {
+pub(crate) fn load_runner(
+    path: impl AsRef<Path>,
+    discovered: &crate::Discovered,
+) -> RunnerResult<Runner> {
     let path = path.as_ref();
     let source = fs::read_to_string(path).map_err(|error| {
         RunnerError::configuration_source(
@@ -130,7 +135,7 @@ pub(crate) fn load_runner(path: impl AsRef<Path>) -> RunnerResult<Runner> {
             error,
         )
     })?;
-    runner_from_toml(&source).map_err(|error| {
+    runner_from_toml_discovered(&source, discovered).map_err(|error| {
         RunnerError::configuration_source(
             format!("invalid server config {}: {error}", path.display()),
             error,
@@ -139,7 +144,15 @@ pub(crate) fn load_runner(path: impl AsRef<Path>) -> RunnerResult<Runner> {
 }
 
 pub(crate) fn runner_from_toml(source: &str) -> RunnerResult<Runner> {
-    AlgorithmFactory::from_toml(source)?.config.build()
+    runner_from_toml_discovered(source, &crate::Discovered::new())
+}
+
+pub(crate) fn runner_from_toml_discovered(
+    source: &str,
+    discovered: &crate::Discovered,
+) -> RunnerResult<Runner> {
+    let source = crate::discovery::resolve(source, discovered)?;
+    AlgorithmFactory::from_toml(&source)?.config.build()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2494,7 +2507,7 @@ bogus = true
     #[test]
     fn deployment_errors_keep_one_path_context() {
         let path = Path::new("/definitely/missing/switchyard-routes.toml");
-        let error = match load_runner(path) {
+        let error = match load_runner(path, &crate::Discovered::new()) {
             Ok(_) => panic!("missing config should fail"),
             Err(error) => error,
         };

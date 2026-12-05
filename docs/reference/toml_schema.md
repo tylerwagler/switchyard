@@ -51,6 +51,58 @@ given", not "claim every model on the deployment".
 default_route = "main"   # names [routes.main]
 ```
 
+## Discovered models
+
+A model server that you load different models into does not need its model named in
+the config. Mark its target `discover = true` and publish it with a
+`[discovered_routes.<name>]` entry. The server reads the first model in the endpoint's
+`GET /v1/models` list when it starts and every `interval_secs` after that. The route's
+`id`, its `display_name` (the listed `name`) and its `context_window` (the listed
+`context_length`) follow what the endpoint serves. `GET /v1/models` changes with it,
+without a restart or reload.
+
+```toml
+[discovery]                      # optional
+interval_secs = 30               # default 30
+state_file = "/var/lib/switchyard/discovered.json"
+
+[targets.box_a]
+llm_client = "box_a"
+discover = true                  # no id: the endpoint supplies it
+
+[targets.box_b]
+llm_client = "box_b"
+discover = true
+
+[discovered_routes.box_a]
+target = "box_a"
+role = "main"
+description = "{name} on box A"  # {name} and {id} are filled in from the endpoint
+
+[discovered_routes.box_b]
+target = "box_b"
+role = "main"
+```
+
+- **Same model on several endpoints.** Entries whose targets serve the same ID become
+  one route. Each session stays on one of its targets, so that server's prompt cache is
+  reused. The other targets are the session's fallbacks. A request with no session ID is
+  placed by its first user message.
+- **Settings.** An entry takes the route settings other than `id`, `type` and `targets`
+  (`role`, `description`, `strip_attribution`, `vision`, and so on). `display_name` and
+  `context_window` set here replace the endpoint's values. Entries are read in name
+  order. A pooled route takes the settings of its first entry. A `role` goes to the
+  first route that claims it, and a later route with the same role is listed without one.
+- **An endpoint that does not answer** keeps the model it last served, so its route
+  stays listed. `state_file` carries that across a restart. Without a last-served model,
+  the entry publishes no route until the endpoint answers.
+- **`default_route`** may name an entry. It follows the entry into a pooled route, and
+  is unset while the entry publishes no route. A client that still sends a model ID an
+  endpoint no longer serves reaches the default route.
+- **Fixed routes** may call a discovered target. The target's `id` is the served model;
+  until the endpoint is first read it is the configured `id`, or the target's name.
+  A fixed route keeps its ID if an endpoint serves a model with the same ID.
+
 `schema_version`, `[targets]`, and `[routes]` must all be present, even when a
 route reaches no upstream. A file without a `[targets]` table is rejected with
 `missing field targets`; an empty `[targets]` table satisfies it.
