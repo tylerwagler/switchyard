@@ -49,8 +49,7 @@ use switchyard_llm_client::observed_translation;
 use switchyard_llm_client::{AuxiliaryOperation, RunObservation, RunObserver};
 use switchyard_protocol::{LlmClientError, Metadata, ModelId, ProviderExtensions, Request, Usage};
 use switchyard_runner::{
-    CallerAuthKind, DecisionTarget, EmbeddingsConfig, ModelInfo, ParseConfig, RerankConfig,
-    ResolvedWebSearch, Route, RunOutput, Runner, RunnerError, SearchConfig,
+    CallerAuthKind, DecisionTarget, ModelInfo, Route, RunOutput, Runner, RunnerError,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{Instrument, Level};
@@ -70,7 +69,7 @@ pub const DEFAULT_LISTEN_BACKLOG: u32 = 65_535;
 /// Default time allowed for active requests to finish during shutdown.
 pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum buffered JSON request size accepted by the LLM endpoints.
+/// Default maximum buffered JSON request size accepted by the LLM endpoints.
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 const HEADER_SELECTED_MODEL: &str = "x-model-router-selected-model";
@@ -198,24 +197,80 @@ struct DecisionLlmClientResponse {
     base_url: String,
 }
 
+/// Configuration that `SIGHUP` replaces. Requests clone it when they start.
+#[derive(Clone)]
+pub(crate) struct ActiveDeployment {
+    runner: Arc<Runner>,
+    pricing: Option<Arc<switchyard_costs::Pricing>>,
+    redactor: Arc<redaction::Redactor>,
+    model_catalog: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
+    safeguards_shadow: Option<Arc<safeguards::ShadowLog>>,
+    safeguards_verdicts: Option<Arc<safeguards::VerdictLog>>,
+}
+
+impl ActiveDeployment {
+    // Opens the safeguards logs the runner names, so a reload follows a changed path or mode.
+    fn new(runner: Runner) -> ServerResult<Self> {
+        let safeguards_shadow = match runner
+            .safeguards()
+            .and_then(|judge| judge.shadow_log.as_ref())
+        {
+            None => None,
+            Some(path) => Some(Arc::new(safeguards::ShadowLog::open(path).map_err(
+                |error| {
+                    ServerError::new(format!(
+                        "cannot open safeguards shadow log {}: {error}",
+                        path.display()
+                    ))
+                },
+            )?)),
+        };
+        // Shadow mode returns no verdicts, so the verdict log stays closed.
+        let safeguards_verdicts = match runner.safeguards() {
+            Some(judge) if judge.shadow_log.is_none() => judge.verdict_log.as_ref(),
+            Some(judge) => {
+                if let Some(path) = &judge.verdict_log {
+                    tracing::warn!(path = %path.display(),
+                        "safeguards verdict_log records nothing in shadow mode");
+                }
+                None
+            }
+            None => None,
+        }
+        .map(|path| {
+            safeguards::VerdictLog::open(path)
+                .map(Arc::new)
+                .map_err(|error| {
+                    ServerError::new(format!(
+                        "cannot open safeguards verdict log {}: {error}",
+                        path.display()
+                    ))
+                })
+        })
+        .transpose()?;
+        Ok(Self {
+            redactor: Arc::new(redaction::Redactor::new(runner.provider_api_keys())),
+            runner: Arc::new(runner),
+            pricing: None,
+            model_catalog: Arc::default(),
+            safeguards_shadow,
+            safeguards_verdicts,
+        })
+    }
+}
+
 /// Shared server state used by all endpoint handlers.
 #[derive(Clone)]
 pub struct ServerState {
-    runner: Arc<Runner>,
-    redactor: Arc<redaction::Redactor>,
+    deployment: Arc<parking_lot::RwLock<ActiveDeployment>>,
+    config_path: Option<PathBuf>,
+    pricing_path: Option<PathBuf>,
     fallback_http: reqwest::Client,
     metrics: prometheus::Registry,
     stats: StatsAccumulator,
     routing_log: Option<SharedRoutingLog>,
     track_cache_eligibility: bool,
-    web_search: Option<ResolvedWebSearch>,
-    embeddings: BTreeMap<String, EmbeddingsConfig>,
-    rerank: BTreeMap<String, RerankConfig>,
-    parse: BTreeMap<String, ParseConfig>,
-    search: BTreeMap<String, SearchConfig>,
-    safeguards_shadow: Option<Arc<safeguards::ShadowLog>>,
-    safeguards_verdicts: Option<Arc<safeguards::VerdictLog>>,
-    model_catalog: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
+    max_request_body_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -274,7 +329,8 @@ impl ServerState {
     /// Every configured route id with the upstream base URLs that serve it, for front ends
     /// (such as switchyard-gate) that check their own rules against the configured routes.
     pub fn route_upstreams(&self) -> Vec<(String, Vec<String>)> {
-        self.runner
+        self.deployment()
+            .runner
             .models()
             .map(|model| {
                 (
@@ -287,7 +343,8 @@ impl ServerState {
 
     /// The configured default route id, which answers models no route names.
     pub fn default_route_id(&self) -> Option<String> {
-        self.runner
+        self.deployment()
+            .runner
             .default_route()
             .map(|id| id.as_str().to_string())
     }
@@ -303,93 +360,99 @@ impl ServerState {
             metrics.clone(),
             runner.models().map(|model| model.algorithm),
         );
-        let web_search = runner.web_search().cloned();
-        let embeddings = runner.embeddings().clone();
-        let rerank = runner.rerank().clone();
-        let parse = runner.parse().clone();
-        let search = runner.search().clone();
-        let redactor = redaction::Redactor::new(runner.provider_api_keys());
-        let safeguards_shadow = match runner
-            .safeguards()
-            .and_then(|judge| judge.shadow_log.as_ref())
-        {
-            None => None,
-            Some(path) => Some(Arc::new(safeguards::ShadowLog::open(path).map_err(
-                |error| {
-                    ServerError::new(format!(
-                        "cannot open safeguards shadow log {}: {error}",
-                        path.display()
-                    ))
-                },
-            )?)),
-        };
-        // Shadow mode returns no verdicts, so the verdict log stays closed.
-        let safeguards_verdicts = match runner.safeguards() {
-            Some(judge) if judge.shadow_log.is_none() => judge.verdict_log.as_ref(),
-            Some(judge) => {
-                if let Some(path) = &judge.verdict_log {
-                    tracing::warn!(path = %path.display(),
-                        "safeguards verdict_log records nothing in shadow mode");
-                }
-                None
-            }
-            None => None,
-        }
-        .map(|path| {
-            safeguards::VerdictLog::open(path)
-                .map(Arc::new)
-                .map_err(|error| {
-                    ServerError::new(format!(
-                        "cannot open safeguards verdict log {}: {error}",
-                        path.display()
-                    ))
-                })
-        })
-        .transpose()?;
         Ok(Self {
-            redactor: Arc::new(redactor),
-            runner: Arc::new(runner),
+            deployment: Arc::new(parking_lot::RwLock::new(ActiveDeployment::new(runner)?)),
+            config_path: None,
+            pricing_path: None,
             fallback_http,
             metrics,
             stats,
             routing_log: None,
             track_cache_eligibility: tracking_enabled_from_env(),
-            web_search,
-            embeddings,
-            rerank,
-            parse,
-            search,
-            safeguards_shadow,
-            safeguards_verdicts,
-            model_catalog: Arc::default(),
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
         })
+    }
+
+    /// Sets the maximum buffered JSON request size, including encoded media.
+    pub fn with_max_request_body_bytes(mut self, max_bytes: usize) -> ServerResult<Self> {
+        if max_bytes == 0 {
+            return Err(ServerError::new(
+                "max_request_body_bytes must be greater than zero",
+            ));
+        }
+        self.max_request_body_bytes = max_bytes;
+        Ok(self)
     }
 
     /// Enables durable per-request routing records at `path`.
     pub fn with_routing_log(mut self, path: impl Into<PathBuf>) -> ServerResult<Self> {
-        self.routing_log = Some(SharedRoutingLog::new(path.into())?);
+        let log = SharedRoutingLog::new(path.into())?;
+        if let Some(pricing) = &self.deployment.read().pricing {
+            log.writer.lock().pricing = (**pricing).clone();
+        }
+        self.routing_log = Some(log);
         Ok(self)
     }
 
-    /// This method loads rates in USD per million tokens for saved routing records.
-    pub fn with_pricing_file(self, path: impl AsRef<std::path::Path>) -> ServerResult<Self> {
-        let prices = switchyard_costs::Pricing::load(path.as_ref()).map_err(ServerError::new)?;
-        let log = self
-            .routing_log
-            .as_ref()
-            .ok_or_else(|| ServerError::new("pricing requires a routing log"))?;
-        log.writer.lock().pricing = prices;
+    /// Loads rates in USD per million tokens for routing and saved call records.
+    pub fn with_pricing_file(mut self, path: impl Into<PathBuf>) -> ServerResult<Self> {
+        let path = path.into();
+        let pricing = switchyard_costs::Pricing::load(&path).map_err(ServerError::new)?;
+        self.set_pricing(&mut self.deployment.write(), pricing);
+        self.pricing_path = Some(path);
         Ok(self)
+    }
+
+    fn set_pricing(&self, deployment: &mut ActiveDeployment, pricing: switchyard_costs::Pricing) {
+        if let Some(log) = &self.routing_log {
+            log.writer.lock().pricing = pricing.clone();
+        }
+        let pricing = Arc::new(pricing);
+        Arc::make_mut(&mut deployment.runner).set_pricing(Arc::clone(&pricing));
+        deployment.pricing = Some(pricing);
+    }
+
+    /// Reloads the config and pricing files. New requests use the new configuration.
+    /// Requests already running keep the configuration they started with.
+    /// A state built without a config file keeps its runner.
+    pub fn reload(&self) -> ServerResult<()> {
+        // Built before the lock is taken, so a file that fails to load changes nothing.
+        let replacement = self
+            .config_path
+            .as_deref()
+            .map(Runner::load)
+            .transpose()?
+            .map(ActiveDeployment::new)
+            .transpose()?;
+        let pricing = self
+            .pricing_path
+            .as_deref()
+            .map(switchyard_costs::Pricing::load)
+            .transpose()
+            .map_err(ServerError::new)?;
+        let mut deployment = self.deployment.write();
+        if let Some(replacement) = replacement {
+            self.stats
+                .add_algorithms(replacement.runner.models().map(|model| model.algorithm));
+            *deployment = replacement;
+        }
+        if let Some(pricing) = pricing {
+            self.set_pricing(&mut deployment, pricing);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deployment(&self) -> ActiveDeployment {
+        self.deployment.read().clone()
     }
 
     /// Returns the route model IDs served by the configured algorithms.
-    pub fn models(&self) -> impl Iterator<Item = &str> {
-        self.runner.models().map(|model| model.id.as_str())
-    }
-
-    /// Returns the resolved hosted web-search settings, if enabled.
-    pub(crate) fn web_search_config(&self) -> Option<&ResolvedWebSearch> {
-        self.web_search.as_ref()
+    pub fn models(&self) -> Vec<String> {
+        self.deployment()
+            .runner
+            .models()
+            .map(|model| model.id.to_string())
+            .collect()
     }
 
     /// HTTP client used by the hosted-web-search bridge for SearXNG requests.
@@ -402,63 +465,42 @@ impl ServerState {
         &self.fallback_http
     }
 
-    /// Named embeddings backends (`[embeddings.*]`).
-    pub(crate) fn embeddings(&self) -> &BTreeMap<String, EmbeddingsConfig> {
-        &self.embeddings
-    }
-
-    /// Named rerank backends (`[rerank.*]`).
-    pub(crate) fn rerank(&self) -> &BTreeMap<String, RerankConfig> {
-        &self.rerank
-    }
-
-    /// Named document-parse backends (`[parse.*]`).
-    pub(crate) fn parse(&self) -> &BTreeMap<String, ParseConfig> {
-        &self.parse
-    }
-
-    /// Named search endpoints (`[search.*]`).
-    pub(crate) fn search(&self) -> &BTreeMap<String, SearchConfig> {
-        &self.search
-    }
-
     /// Returns the caller credential family used by `model`, if any.
-    pub fn caller_auth_kind(&self, model: &str) -> Option<&'static str> {
-        self.runner
+    /// Fails if no route matches `model`.
+    pub fn caller_auth_kind(&self, model: &str) -> ServerResult<Option<&'static str>> {
+        let runner = self.deployment().runner;
+        let route = runner
             .route(model)
-            .and_then(|route| route.caller_auth())
-            .map(|kind| kind.as_str())
-    }
-
-    fn route_for_model(&self, model: &str) -> Option<&Route> {
-        self.runner.route(model)
-    }
-
-    fn decision_response(
-        &self,
-        route_model: &ModelId,
-        outcome: &RoutingOutcome,
-        response: Option<Value>,
-    ) -> Option<DecisionResponse> {
-        let description = self.runner.describe_decision(route_model, outcome)?;
-        let convert = |target: DecisionTarget| DecisionTargetResponse {
-            target: target.target,
-            model: target.model,
-            llm_client: DecisionLlmClientResponse {
-                format: target.format,
-                base_url: target.base_url,
-            },
-            extra_body: target.extra_body,
-            reasoning_effort: target.reasoning_effort,
-        };
-        Some(DecisionResponse {
-            selected: convert(description.selected),
-            fallbacks: description.fallbacks.into_iter().map(convert).collect(),
-            metadata: description.metadata,
-            response,
-        })
+            .ok_or_else(|| ServerError::new(format!("unknown route model {model:?}")))?;
+        Ok(route.caller_auth().map(|kind| kind.as_str()))
     }
 }
+
+fn decision_response(
+    runner: &Runner,
+    route_model: &ModelId,
+    outcome: &RoutingOutcome,
+    response: Option<Value>,
+) -> Option<DecisionResponse> {
+    let description = runner.describe_decision(route_model, outcome)?;
+    let convert = |target: DecisionTarget| DecisionTargetResponse {
+        target: target.target,
+        model: target.model,
+        llm_client: DecisionLlmClientResponse {
+            format: target.format,
+            base_url: target.base_url,
+        },
+        extra_body: target.extra_body,
+        reasoning_effort: target.reasoning_effort,
+    };
+    Some(DecisionResponse {
+        selected: convert(description.selected),
+        fallbacks: description.fallbacks.into_iter().map(convert).collect(),
+        metadata: description.metadata,
+        response,
+    })
+}
+
 /// Runtime options shared by server entry points.
 #[derive(Clone, Debug)]
 pub struct ServerRunOptions {
@@ -547,11 +589,34 @@ impl BoundServer {
         self,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> ServerResult<()> {
+        let mut reload_signal = shutdown::ReloadSignal::new();
         let shutdown_timeout = self.options.shutdown_timeout;
-        if let Some(tls) = self.options.tls {
-            serve_tls(self.listener, self.router, tls, shutdown_timeout, shutdown).await
-        } else {
-            serve(self.listener, self.router, shutdown_timeout, shutdown).await
+        let tls_config = match &self.options.tls {
+            Some(tls) => Some(load_tls_config(tls).await?),
+            None => None,
+        };
+        let (listener, router, server_tls_config) =
+            (self.listener, self.router, tls_config.clone());
+        let server = async move {
+            match server_tls_config {
+                Some(config) => {
+                    serve_tls(listener, router, config, shutdown_timeout, shutdown).await
+                }
+                None => serve(listener, router, shutdown_timeout, shutdown).await,
+            }
+        };
+        tokio::pin!(server);
+        loop {
+            tokio::select! {
+                result = &mut server => return result,
+                () = reload_signal.recv() => {
+                    tracing::info!("SIGHUP received; reloading configuration");
+                    let tls = self.options.tls.as_ref().zip(tls_config.as_ref());
+                    if let Err(error) = reload(&self.state, tls).await {
+                        tracing::error!(%error, "reload failed; keeping the current configuration");
+                    }
+                }
+            }
         }
     }
 
@@ -560,20 +625,39 @@ impl BoundServer {
     }
 }
 
+// Validates every file before it replaces anything, so a bad file changes nothing.
+async fn reload(
+    state: &ServerState,
+    tls: Option<(&TlsOptions, &RustlsConfig)>,
+) -> ServerResult<()> {
+    if let Some((tls, config)) = tls {
+        let new_config = load_tls_config(tls).await?;
+        state.reload()?;
+        config.reload_from_config(new_config.get_inner());
+    } else {
+        state.reload()?;
+    }
+    tracing::info!("configuration reloaded");
+    Ok(())
+}
+
+async fn load_tls_config(tls: &TlsOptions) -> ServerResult<RustlsConfig> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // This fails only if another thread installed a provider first, which is fine.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+    RustlsConfig::from_pem_file(&tls.cert, &tls.key)
+        .await
+        .map_err(server_io_error)
+}
+
 async fn serve_tls(
     listener: TcpListener,
     router: Router,
-    tls: TlsOptions,
+    config: RustlsConfig,
     shutdown_timeout: Duration,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> ServerResult<()> {
-    if let Err(error) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
-        tracing::debug!(?error, "TLS crypto provider was already installed");
-    }
-
-    let config = RustlsConfig::from_pem_file(tls.cert, tls.key)
-        .await
-        .map_err(server_io_error)?;
     let std_listener = listener.into_std().map_err(server_io_error)?;
     let server = axum_server::from_tcp_rustls(std_listener, config).map_err(server_io_error)?;
     let handle = axum_server::Handle::new();
@@ -767,7 +851,7 @@ fn primary_llm_routes() -> Router<ServerState> {
 // Applies the serving limits and request timing shared by both public router constructors.
 fn finish_router(router: Router<ServerState>, state: ServerState) -> Router {
     router
-        .layer(DefaultBodyLimit::max(DEFAULT_MAX_REQUEST_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(state.max_request_body_bytes))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             redaction::redact_response,
@@ -796,34 +880,65 @@ fn server_io_error(error: std::io::Error) -> ServerError {
 
 async fn openai_chat_completions(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     Extension(started): Extension<RequestStart>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    handle_endpoint(state, started, headers, body, WireFormat::OpenAiChat).await
+    handle_endpoint(
+        state,
+        deployment,
+        started,
+        headers,
+        body,
+        WireFormat::OpenAiChat,
+    )
+    .await
 }
 
 async fn anthropic_messages(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     Extension(started): Extension<RequestStart>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    handle_endpoint(state, started, headers, body, WireFormat::AnthropicMessages).await
+    handle_endpoint(
+        state,
+        deployment,
+        started,
+        headers,
+        body,
+        WireFormat::AnthropicMessages,
+    )
+    .await
 }
 
 async fn openai_responses(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     Extension(started): Extension<RequestStart>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    handle_endpoint(state, started, headers, body, WireFormat::OpenAiResponses).await
+    handle_endpoint(
+        state,
+        deployment,
+        started,
+        headers,
+        body,
+        WireFormat::OpenAiResponses,
+    )
+    .await
 }
 
 // Forwards unmatched requests unchanged to the configured API root.
-async fn proxy_unmatched(State(state): State<ServerState>, request: HttpRequest) -> Response {
-    let Some(base_url) = state.runner.fallback_base_url() else {
+async fn proxy_unmatched(
+    State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
+    request: HttpRequest,
+) -> Response {
+    let Some(base_url) = deployment.runner.fallback_base_url() else {
         return not_found().await;
     };
     let (mut parts, body) = request.into_parts();
@@ -947,16 +1062,18 @@ struct DecisionEndpointRequest {
 
 /// Selects a target while still allowing the algorithm's classifier and judge calls.
 async fn decision(
-    State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<DecisionEndpointRequest>, JsonRejection>,
 ) -> Response {
     let span = observability::request_span(&headers);
-    decision_inner(state, headers, body).instrument(span).await
+    decision_inner(deployment.runner, headers, body)
+        .instrument(span)
+        .await
 }
 
 async fn decision_inner(
-    state: ServerState,
+    runner: Arc<Runner>,
     headers: HeaderMap,
     body: std::result::Result<Json<DecisionEndpointRequest>, JsonRejection>,
 ) -> Response {
@@ -974,7 +1091,7 @@ async fn decision_inner(
     };
     let input_format = body.input_format;
     let (route, request) = match resolve_route(
-        &state,
+        &runner,
         metadata_from_headers(headers),
         body.request,
         input_format,
@@ -1017,7 +1134,7 @@ async fn decision_inner(
         }
         None => None,
     };
-    match state.decision_response(&route_model, &outcome, response) {
+    match decision_response(&runner, &route_model, &outcome, response) {
         Some(response) => Json(response).into_response(),
         None => {
             server_error("routing outcome contains a model with no callable target configuration")
@@ -1027,7 +1144,7 @@ async fn decision_inner(
 
 /// Anthropic token counting against the route's explicitly configured target.
 async fn anthropic_count_tokens(
-    State(state): State<ServerState>,
+    Extension(ActiveDeployment { runner, .. }): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
@@ -1038,7 +1155,7 @@ async fn anthropic_count_tokens(
         }
     };
     let (route, request) = match resolve_route(
-        &state,
+        &runner,
         metadata_from_headers(headers),
         body,
         WireFormat::AnthropicMessages,
@@ -1065,12 +1182,12 @@ async fn anthropic_count_tokens(
 }
 
 async fn openai_responses_input_tokens(
-    State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
     openai_responses_auxiliary(
-        state,
+        deployment.runner,
         headers,
         body,
         AuxiliaryOperation::ResponsesInputTokens,
@@ -1079,16 +1196,22 @@ async fn openai_responses_input_tokens(
 }
 
 async fn openai_responses_compact(
-    State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    openai_responses_auxiliary(state, headers, body, AuxiliaryOperation::ResponsesCompact).await
+    openai_responses_auxiliary(
+        deployment.runner,
+        headers,
+        body,
+        AuxiliaryOperation::ResponsesCompact,
+    )
+    .await
 }
 
 // Resolves route aliases and configured credentials before calling a model-bearing Responses API.
 async fn openai_responses_auxiliary(
-    state: ServerState,
+    runner: Arc<Runner>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
     operation: AuxiliaryOperation,
@@ -1103,7 +1226,7 @@ async fn openai_responses_auxiliary(
         }
     };
     let (route, request) = match resolve_route(
-        &state,
+        &runner,
         metadata_from_headers(headers),
         body,
         WireFormat::OpenAiResponses,
@@ -1130,19 +1253,21 @@ async fn openai_responses_auxiliary(
 
 async fn handle_endpoint(
     state: ServerState,
+    deployment: ActiveDeployment,
     started: RequestStart,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
     wire_format: WireFormat,
 ) -> Response {
     let span = observability::request_span(&headers);
-    handle_endpoint_inner(state, started, headers, body, wire_format)
+    handle_endpoint_inner(state, deployment, started, headers, body, wire_format)
         .instrument(span)
         .await
 }
 
 async fn handle_endpoint_inner(
     state: ServerState,
+    deployment: ActiveDeployment,
     started: RequestStart,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
@@ -1183,6 +1308,7 @@ async fn handle_endpoint_inner(
             let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
             let handled = handle_llm_request(
                 state,
+                deployment,
                 started,
                 metadata,
                 body,
@@ -1228,7 +1354,7 @@ fn llm_json_body(
 // the large error type is intentional, not propagated up a call stack.
 #[allow(clippy::type_complexity, clippy::result_large_err)]
 fn resolve_route(
-    state: &ServerState,
+    runner: &Runner,
     mut metadata: Metadata,
     mut body: Value,
     wire_format: WireFormat,
@@ -1253,7 +1379,7 @@ fn resolve_route(
                 "invalid_request_error",
             )
         })?;
-    let route = state.route_for_model(&requested_model).ok_or_else(|| {
+    let route = runner.route(&requested_model).ok_or_else(|| {
         error_response(
             StatusCode::NOT_FOUND,
             format!("No route registered for model {requested_model}"),
@@ -1277,13 +1403,27 @@ fn resolve_route(
             "invalid_request_error",
         ));
     }
-    if let Some(capability) =
-        capabilities::unsupported_capability(route.capabilities(), &llm_request, &body)
+    if let Err(message) =
+        capabilities::validate_reasoning_effort(route.capabilities(), &llm_request)
     {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            "invalid_request_error",
+        ));
+    }
+    if let Some(capability) =
+        capabilities::unsupported_capability(route.capabilities(), &llm_request, &body)
+    {
+        let declaration = match capability {
+            "reasoning" => "reasoning_levels = []".to_string(),
+            capability => format!("{capability} = false"),
+        };
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
             format!(
-                "route {requested_model} declares {capability} = false; remove the unsupported input or select another route"
+                "route {requested_model} declares {declaration}; remove the unsupported input or select another route"
             ),
             "invalid_request_error",
             "unsupported_capability",
@@ -1302,21 +1442,23 @@ fn resolve_route(
 /// Resolves and executes an LLM request, attaching route identity when durable logging is enabled.
 async fn handle_llm_request(
     state: ServerState,
+    deployment: ActiveDeployment,
     mut started: RequestStart,
     metadata: Metadata,
     mut body: Value,
     wire_format: WireFormat,
     routing_log_context: Option<routing_log::RoutingLogContext>,
 ) -> Response {
+    let runner = &deployment.runner;
     // Claude Code's native two-stage auto-mode classifier (`[safeguards] native_model`): stage 2 goes to the
     // judge route, decided here so the attribution strip below follows that route.
     let native = if wire_format == WireFormat::AnthropicMessages {
-        safeguards::native_stage(&state, &body)
+        safeguards::native_stage(runner, &body)
     } else {
         None
     };
     let native_transcript = if native == Some(safeguards::NativeStage::Two) {
-        safeguards::native_to_judge(&state, &mut body)
+        safeguards::native_to_judge(runner, &mut body)
     } else {
         None
     };
@@ -1329,7 +1471,7 @@ async fn handle_llm_request(
         let strips = body
             .get("model")
             .and_then(Value::as_str)
-            .and_then(|model| state.route_for_model(model))
+            .and_then(|model| runner.route(model))
             .is_some_and(Route::strips_attribution);
         if strips {
             attribution::strip(&mut body);
@@ -1338,7 +1480,8 @@ async fn handle_llm_request(
     // Native stage 1 is answered here, from the decision model.
     if native == Some(safeguards::NativeStage::One) {
         let session_id = metadata.session_id.clone();
-        return Json(safeguards::native_stage1(&state, &body, session_id).await).into_response();
+        return Json(safeguards::native_stage1(&state, &deployment, &body, session_id).await)
+            .into_response();
     }
     let (mut safeguards, classifier_tap) = if wire_format == WireFormat::AnthropicMessages {
         let session_id = metadata.session_id.clone();
@@ -1346,6 +1489,7 @@ async fn handle_llm_request(
             safeguards::take_request(&mut body).map(|context| {
                 safeguards::answer(
                     &state,
+                    &deployment,
                     context,
                     &body,
                     session_id.clone(),
@@ -1353,9 +1497,9 @@ async fn handle_llm_request(
                 )
             }),
             if native == Some(safeguards::NativeStage::Two) {
-                safeguards::native_stage2_tap(&state, session_id, native_transcript)
+                safeguards::native_stage2_tap(&deployment, session_id, native_transcript)
             } else {
-                safeguards::client_classifier_tap(&state, &body, session_id)
+                safeguards::client_classifier_tap(&deployment, &body, session_id)
             },
         )
     } else {
@@ -1366,11 +1510,12 @@ async fn handle_llm_request(
     // routing or any model call (server-side search tools carry no input_schema,
     // which vLLM rejects with a 422). All other traffic continues as normal.
     if let Some(response) =
-        websearch::maybe_short_circuit(&state, wire_format, &body, &mut safeguards).await
+        websearch::maybe_short_circuit(&state, &deployment, wire_format, &body, &mut safeguards)
+            .await
     {
         return response;
     }
-    let (route, request) = match resolve_route(&state, metadata, body, wire_format) {
+    let (route, request) = match resolve_route(runner, metadata, body, wire_format) {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
@@ -1450,7 +1595,7 @@ async fn handle_llm_request(
         request_extensions,
         safeguards,
         classifier_tap,
-        Arc::clone(&state.redactor),
+        Arc::clone(&deployment.redactor),
     )
     .await
     {
@@ -1602,10 +1747,11 @@ fn sanitize_routing_header_value(value: &str) -> Option<String> {
 }
 
 fn algorithm_error(error: LibsyError) -> Response {
-    let LibsyError::ClientCall { source, .. } = &error else {
-        return server_error(error.to_string());
-    };
-    client_error(source)
+    match &error {
+        LibsyError::InvalidRequest { message } => invalid_request_error(message),
+        LibsyError::ClientCall { source, .. } => client_error(source),
+        _ => server_error(error.to_string()),
+    }
 }
 
 fn runner_error(error: RunnerError) -> Response {
@@ -1631,24 +1777,26 @@ fn client_error(error: &LlmClientError) -> Response {
             "response_state_conflict",
         ),
         LlmClientError::InvalidRequest { message }
-        | LlmClientError::RequestTranslation(message) => error_response(
-            StatusCode::BAD_REQUEST,
-            message,
-            "invalid_request_error",
-            "invalid_request_error",
-        ),
+        | LlmClientError::RequestTranslation(message) => invalid_request_error(message),
         LlmClientError::Configuration { message } => error_response(
             StatusCode::BAD_GATEWAY,
             message,
             "upstream_error",
             "upstream_configuration_error",
         ),
-        LlmClientError::ContextWindowExceeded { message, .. } => error_response(
-            StatusCode::BAD_REQUEST,
-            format!("{CAPABILITY_REJECTED_PROMPT_TOO_LONG}: {message}"),
-            "invalid_request_error",
-            "context_length_exceeded",
-        ),
+        LlmClientError::ContextWindowExceeded { message, .. } => {
+            let mut response = error_response(
+                StatusCode::BAD_REQUEST,
+                format!("{CAPABILITY_REJECTED_PROMPT_TOO_LONG}: {message}"),
+                "invalid_request_error",
+                "context_length_exceeded",
+            );
+            // The provider's message can quote request content; log only the error class.
+            response
+                .extensions_mut()
+                .insert(RequestLogError("context_length_exceeded".to_string()));
+            response
+        }
         LlmClientError::TemporarilyUnavailable => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             error.to_string(),
@@ -1809,6 +1957,15 @@ fn invalid_body_error(status: StatusCode, message: impl Into<String>) -> Respons
     error_response(status, message, "invalid_request_error", "invalid_body")
 }
 
+fn invalid_request_error(message: impl Into<String>) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        message,
+        "invalid_request_error",
+        "invalid_request_error",
+    )
+}
+
 fn error_response(
     status: StatusCode,
     message: impl Into<String>,
@@ -1826,26 +1983,29 @@ struct ModelsQuery {
 }
 
 async fn models(
-    State(state): State<ServerState>,
+    Extension(ActiveDeployment {
+        runner,
+        model_catalog,
+        ..
+    }): Extension<ActiveDeployment>,
     query: std::result::Result<Query<ModelsQuery>, QueryRejection>,
 ) -> Json<Value> {
     if query.is_ok_and(|Query(query)| query.available) {
-        return Json(available_models(&state).await);
+        return Json(available_models(&runner).await);
     }
     // Held across the probes, so concurrent requests share one discovery.
-    let mut cache = state.model_catalog.lock().await;
+    let mut cache = model_catalog.lock().await;
     if let Some((updated, catalog)) = cache.as_ref()
         && updated.elapsed() < Duration::from_secs(60)
     {
         return Json(catalog.clone());
     }
-    let mut models: Vec<_> = state.runner.models().collect();
+    let mut models: Vec<_> = runner.models().collect();
     let probes = models
         .iter_mut()
         .filter(|model| model.capabilities.context_window.is_none())
         .map(|model| async {
-            model.capabilities.context_window =
-                discover_context_window(&state.runner, model.id).await;
+            model.capabilities.context_window = discover_context_window(&runner, model.id).await;
         });
     // Keep completed discoveries even when another backend exhausts the shared budget.
     let _ = tokio::time::timeout(
@@ -1853,12 +2013,11 @@ async fn models(
         futures_util::future::join_all(probes),
     )
     .await;
-    let mut payload =
-        model_list_payload(models, state.runner.default_route().map(|id| id.as_str()));
+    let mut payload = model_list_payload(models, runner.default_route().map(|id| id.as_str()));
     // Advertise non-chat backends too, so /v1/models is a truthful capability
     // listing (chat + embeddings + rerank + parse + search).
     if let Some(data) = payload.get_mut("data").and_then(Value::as_array_mut) {
-        data.extend(auxiliary::capability_entries(&state));
+        data.extend(auxiliary::capability_entries(&runner));
     }
     *cache = Some((Instant::now(), payload.clone()));
     Json(payload)
@@ -1876,12 +2035,8 @@ async fn discover_context_window(runner: &Runner, model: &ModelId) -> Option<u32
 
 /// The chat routes a caller can use right now: at least one of the route's upstreams
 /// accepts connections (the same probe as `/v1/upstreams`, each upstream probed once).
-async fn available_models(state: &ServerState) -> Value {
-    let mut urls: Vec<&str> = state
-        .runner
-        .models()
-        .flat_map(|model| model.base_urls)
-        .collect();
+async fn available_models(runner: &Runner) -> Value {
+    let mut urls: Vec<&str> = runner.models().flat_map(|model| model.base_urls).collect();
     urls.sort_unstable();
     urls.dedup();
     let probes = urls
@@ -1893,11 +2048,10 @@ async fn available_models(state: &ServerState) -> Value {
         .flatten()
         .collect();
     model_list_payload(
-        state
-            .runner
+        runner
             .models()
             .filter(|model| model.base_urls.iter().any(|url| reachable.contains(url))),
-        state.runner.default_route().map(|id| id.as_str()),
+        runner.default_route().map(|id| id.as_str()),
     )
 }
 
@@ -1959,8 +2113,9 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000
 /// credentials, or depending on the model being loaded. Probes run on demand
 /// and concurrently, so the endpoint costs one timeout at worst regardless of
 /// how many upstreams are down.
-async fn upstreams(State(state): State<ServerState>) -> Json<Value> {
-    let runner = &state.runner;
+async fn upstreams(
+    Extension(ActiveDeployment { runner, .. }): Extension<ActiveDeployment>,
+) -> Json<Value> {
     let mut entries: Vec<(&str, &str, &str)> = Vec::new();
     for (name, url) in runner.upstreams() {
         entries.push(("llm_client", name, url));
@@ -2086,20 +2241,52 @@ fn model_list_payload<'a>(
 
 // Claude Code's `/model` picker shows `display_name` and `description`.
 fn model_entry_json(model: &ModelInfo) -> Value {
-    let capabilities = model.capabilities;
+    let capabilities = &model.capabilities;
+    let id = model.id.as_str();
+    let display_name = model.display_name.unwrap_or(id);
+    let has_vision = capabilities.vision.unwrap_or(false);
+    let input_modalities: &[&'static str] = if has_vision {
+        &["text", "image", "video"]
+    } else {
+        &["text"]
+    };
+    let mut supported_parameters = vec![];
+    if capabilities.tool_calling {
+        supported_parameters.push("tools");
+    }
+    if let Some(rl) = capabilities.reasoning_levels.as_ref()
+        && !rl.is_empty()
+    {
+        supported_parameters.push("reasoning");
+    }
+    // TODO: supported_parameters usually has all this too:
+    // tool_choice, structured_outputs, response_format, include_reasoning, temperature, top_p, top_k, min_p, seed, stop, logprobs, and frequency_penalty
     let mut entry = json!({
-        "id": model.id.as_str(),
+        // The model ID
+        "id": id,
+        "canonical_slug": id,
+
+        // The route's configured display name, or its id.
+        "name": display_name,
+        "display_name": display_name,
+
         "object": "model",
         "type": "model",
         "created": 0,
         "owned_by": "switchyard",
-        "display_name": model.display_name.unwrap_or(model.id.as_str()),
         // OpenAI-compatible clients read the context window from this field.
         "context_length": capabilities.context_window,
+        "architecture": {
+            "input_modalities": input_modalities,
+            "output_modalities": ["text"]
+        },
+        "supports_vision": has_vision,
+        "supported_reasoning_efforts": capabilities.reasoning_levels,
+        "supported_parameters": supported_parameters,
         "capabilities": {
             "streaming": true,
             "tool_calling": capabilities.tool_calling,
-            "vision": capabilities.vision,
+            "vision": has_vision,
             "supported_inbound_formats": [
                 "openai-chat-completions",
                 "openai-responses",
@@ -2120,9 +2307,9 @@ fn startup_banner(options: &ServerRunOptions, state: &ServerState, color: bool) 
     let scheme = if options.is_tls() { "https" } else { "http" };
     let listen_url = url_for_addr(scheme, options.addr);
     let request_url = request_url_for_addr(scheme, options.addr);
-    let routes = state.models().collect::<Vec<_>>();
+    let routes = state.models();
     let route_list = routes.join(", ");
-    let example_model = routes.first().copied().unwrap_or("switchyard/route");
+    let example_model = routes.first().map_or("switchyard/route", String::as_str);
     let example_body = json!({
         "model": example_model,
         "messages": [{"role": "user", "content": "Hello from Switchyard"}],
@@ -2156,10 +2343,7 @@ fn render_startup_banner_art(color: bool) -> String {
 }
 
 fn dry_run_summary(state: &ServerState) -> String {
-    format!(
-        "server OK: {}",
-        state.models().collect::<Vec<_>>().join(", ")
-    )
+    format!("server OK: {}", state.models().join(", "))
 }
 
 fn url_for_addr(scheme: &'static str, addr: SocketAddr) -> String {
@@ -2722,35 +2906,47 @@ target = "judge"
     // The provider's message can quote request content, so the request log
     // records only the error class while the client still sees the message.
     #[test]
-    fn upstream_error_redacts_request_log_error() {
+    fn provider_error_redacts_request_log_error() {
         const LEAKED: &str = "SECRET-quoted-request-content";
-        let error = LlmClientError::UpstreamHttp {
-            status: StatusCode::BAD_GATEWAY,
-            body: format!(
-                r#"{{"error":{{"message":"validation failed: {LEAKED}","code":"invalid_request_{LEAKED}"}}}}"#
+        for (error, log_class, api_code) in [
+            (
+                LlmClientError::UpstreamHttp {
+                    status: StatusCode::BAD_GATEWAY,
+                    body: format!(
+                        r#"{{"error":{{"message":"validation failed: {LEAKED}","code":"invalid_request_{LEAKED}"}}}}"#
+                    ),
+                    headers: Box::default(),
+                },
+                "upstream_error",
+                format!("invalid_request_{LEAKED}"),
             ),
-            headers: Box::default(),
-        };
-        for wire_format in [
-            WireFormat::OpenAiChat,
-            WireFormat::OpenAiResponses,
-            WireFormat::AnthropicMessages,
+            (
+                LlmClientError::ContextWindowExceeded {
+                    model: ModelId::from("strong"),
+                    message: format!("prompt too long: {LEAKED}"),
+                },
+                "context_length_exceeded",
+                "context_length_exceeded".to_string(),
+            ),
         ] {
-            let response = render_error_response(client_error(&error), wire_format);
-            let events = captured_events(|| request_log_context().emit(&response));
-            assert_eq!(events.len(), 1);
-            assert!(!events[0].message.contains(LEAKED), "{}", events[0].message);
-            assert!(
-                events[0].message.contains("upstream_error"),
-                "{}",
-                events[0].message
-            );
-            let api_error = response
-                .extensions()
-                .get::<ApiError>()
-                .expect("ApiError extension");
-            assert!(api_error.message.contains(LEAKED), "{}", api_error.message);
-            assert_eq!(api_error.code, format!("invalid_request_{LEAKED}"));
+            for wire_format in [
+                WireFormat::OpenAiChat,
+                WireFormat::OpenAiResponses,
+                WireFormat::AnthropicMessages,
+            ] {
+                let response = render_error_response(client_error(&error), wire_format);
+                let events = captured_events(|| request_log_context().emit(&response));
+                assert_eq!(events.len(), 1);
+                let log = &events[0].message;
+                assert!(!log.contains(LEAKED), "{log}");
+                assert!(log.contains(log_class), "{log}");
+                let api_error = response
+                    .extensions()
+                    .get::<ApiError>()
+                    .expect("ApiError extension");
+                assert!(api_error.message.contains(LEAKED), "{}", api_error.message);
+                assert_eq!(api_error.code, api_code);
+            }
         }
     }
 
@@ -2865,5 +3061,188 @@ target = "judge"
         );
         // Only the allowlist travels upstream-to-client.
         assert!(headers.get("authorization").is_none());
+    }
+
+    // SIGHUP swaps in a new route and TLS certificate while a stream on the old config finishes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sighup_reloads_config_and_tls_while_active_stream_finishes() {
+        const CERT_A: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBODCB36ADAgECAhR2cl+8700Tg0Zec5l9kY7RxTaAgDAKBggqhkjOPQQDAjAR\n\
+MQ8wDQYDVQQDDAZ0ZXN0LUEwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTEyMzEwMDAw\n\
+MDBaMBExDzANBgNVBAMMBnRlc3QtQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n\
+BBPeo3YxmfOrsw/YlpKKSkAosUi5L+DCBIbEsNCSs2kudmKozPwzsNtSg/0vZtt7\n\
+Js79vKmAK3WaGSruW4pnWp2jEzARMA8GA1UdEQQIMAaHBH8AAAEwCgYIKoZIzj0E\n\
+AwIDSAAwRQIgRRPZilHS3cciOi9JfPQ7Wmz9djMDePkSJ5N8KTKqesUCIQC2OV3V\n\
+h/Y5z7M5ihn7xcUwfcyG6WCz6J0Rt5dJk5V+og==\n\
+-----END CERTIFICATE-----\n";
+        const KEY_A: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgltJE0yR+8JtLvviW\n\
+rVe4MTA3Nc6wXdfTrXiK4WxvXtChRANCAAQT3qN2MZnzq7MP2JaSikpAKLFIuS/g\n\
+wgSGxLDQkrNpLnZiqMz8M7DbUoP9L2bbeybO/bypgCt1mhkq7luKZ1qd\n\
+-----END PRIVATE KEY-----\n";
+        const CERT_B: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBODCB36ADAgECAhRT7APq5IL1fczdoL8ROkzs2rOwBTAKBggqhkjOPQQDAjAR\n\
+MQ8wDQYDVQQDDAZ0ZXN0LUIwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTEyMzEwMDAw\n\
+MDBaMBExDzANBgNVBAMMBnRlc3QtQjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n\
+BIvUjJNxIh8zMJySXYVW/HBz5+v4fG6F6rgRuCESfwguahRRh1OrrS2ElB6fYhnI\n\
+Y7LmTda4wpz++JWc1yTsxMujEzARMA8GA1UdEQQIMAaHBH8AAAEwCgYIKoZIzj0E\n\
+AwIDSAAwRQIgUU1RQTVbXwAFQNK3gDmF5iW2hEBOCQxxwyWT2fgIsgQCIQD6gVG5\n\
+mxM+d/PPNUY6FjdYkC9D58qmvSxENwivDnZVqA==\n\
+-----END CERTIFICATE-----\n";
+        const KEY_B: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHGS227k/LpI1mpjf\n\
+aGelqtFerlWJ42oISDR2UBOWKAWhRANCAASL1IyTcSIfMzCckl2FVvxwc+fr+Hxu\n\
+heq4EbghEn8ILmoUUYdTq60thJQen2IZyGOy5k3WuMKc/viVnNck7MTL\n\
+-----END PRIVATE KEY-----\n";
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (upstream_started, upstream_release) = (Arc::clone(&started), Arc::clone(&release));
+        let upstream_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                if body["stream"] == true {
+                    let stream = async_stream::stream! {
+                        upstream_started.notify_one();
+                        upstream_release.notified().await;
+                        let chunk = json!({
+                            "id": "1",
+                            "object": "chat.completion.chunk",
+                            "model": body["model"],
+                            "choices": [{"index": 0, "delta": {"content": "stream-ok"}, "finish_reason": "stop"}],
+                        });
+                        yield Ok::<_, std::convert::Infallible>(format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+                    };
+                    return ([(CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream))
+                        .into_response();
+                }
+                Json(json!({
+                    "id": "1",
+                    "object": "chat.completion",
+                    "model": body["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                }))
+                .into_response()
+            }),
+        );
+        let upstream_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("upstream bind");
+        let upstream_url = format!("http://{}/v1", upstream_listener.local_addr().unwrap());
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let route = |name: &str| {
+            format!(
+                "[routes.{name}]\nid = \"route-{name}\"\ntype = \"passthrough\"\ntarget = \"only\"\n"
+            )
+        };
+        let config_a = format!(
+            r#"schema_version = 1
+[llm_clients.upstream]
+format = "openai_chat"
+base_url = "{upstream_url}"
+[targets.only]
+id = "only-model"
+llm_client = "upstream"
+{}"#,
+            route("a")
+        );
+        std::fs::write(&config_path, &config_a).expect("write config A");
+        std::fs::write(&cert_path, CERT_A).expect("write cert A");
+        std::fs::write(&key_path, KEY_A).expect("write key A");
+
+        let state = config::load_server_state(&config_path).expect("load state");
+        let bound = BoundServer::bind(
+            state,
+            ServerRunOptions {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                backlog: 16,
+                dry_run: false,
+                shutdown_timeout: Duration::from_secs(1),
+                tls: Some(TlsOptions {
+                    cert: cert_path.clone(),
+                    key: key_path.clone(),
+                }),
+            },
+        )
+        .expect("bind server");
+        let base_url = format!("https://{}", bound.local_addr());
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn(bound.serve(async move {
+            let _ = shutdown_rx.await;
+        }));
+
+        let client_for = |pem: &str| {
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+                .build()
+                .unwrap()
+        };
+        let client_a = client_for(CERT_A);
+        let client_b = client_for(CERT_B);
+        let chat = |client: &reqwest::Client, model: &str, stream: bool| {
+            client
+                .post(format!("{base_url}/v1/chat/completions"))
+                .json(&json!({
+                    "model": model,
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }))
+                .send()
+        };
+
+        // Start a stream on route-a and hold it open across the reload.
+        let stream = chat(&client_a, "route-a", true);
+        let stream_task = tokio::spawn(async move {
+            stream
+                .await
+                .expect("stream response")
+                .text()
+                .await
+                .expect("stream body")
+        });
+        started.notified().await;
+
+        // Add route-b, switch to certificate B, and send SIGHUP.
+        std::fs::write(&config_path, config_a + &route("b")).expect("write config B");
+        std::fs::write(&cert_path, CERT_B).expect("write cert B");
+        std::fs::write(&key_path, KEY_B).expect("write key B");
+        std::process::Command::new("kill")
+            .args(["-HUP", &std::process::id().to_string()])
+            .status()
+            .expect("send SIGHUP");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client_b
+                .get(format!("{base_url}/health"))
+                .send()
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("TLS certificate reloaded on SIGHUP");
+
+        release.notify_one();
+        let stream_body = stream_task.await.expect("stream task");
+        assert!(stream_body.contains("stream-ok"), "{stream_body}");
+
+        let response = chat(&client_b, "route-b", false)
+            .await
+            .expect("route-b request");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let _ = shutdown.send(());
+        let _ = server_task.await;
+        upstream_task.abort();
     }
 }

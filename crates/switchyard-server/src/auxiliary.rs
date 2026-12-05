@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use opentelemetry::{KeyValue, global};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::ServerState;
+use crate::{ActiveDeployment, ServerState};
 
 const EMBEDDINGS_PATH: &str = "/embeddings";
 const RERANK_PATH: &str = "/rerank";
@@ -29,20 +29,32 @@ const PARSE_PATH: &str = "/parse";
 
 pub(crate) async fn embeddings_default(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    relay_kind(&state, "embeddings", EMBEDDINGS_PATH, None, &headers, body).await
+    relay_kind(
+        &state,
+        &deployment.runner,
+        "embeddings",
+        EMBEDDINGS_PATH,
+        None,
+        &headers,
+        body,
+    )
+    .await
 }
 
 pub(crate) async fn embeddings_named(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     Path(name): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     relay_kind(
         &state,
+        &deployment.runner,
         "embeddings",
         EMBEDDINGS_PATH,
         Some(&name),
@@ -54,36 +66,76 @@ pub(crate) async fn embeddings_named(
 
 pub(crate) async fn rerank_default(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    relay_kind(&state, "rerank", RERANK_PATH, None, &headers, body).await
+    relay_kind(
+        &state,
+        &deployment.runner,
+        "rerank",
+        RERANK_PATH,
+        None,
+        &headers,
+        body,
+    )
+    .await
 }
 
 pub(crate) async fn rerank_named(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     Path(name): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    relay_kind(&state, "rerank", RERANK_PATH, Some(&name), &headers, body).await
+    relay_kind(
+        &state,
+        &deployment.runner,
+        "rerank",
+        RERANK_PATH,
+        Some(&name),
+        &headers,
+        body,
+    )
+    .await
 }
 
 pub(crate) async fn parse_default(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    relay_kind(&state, "parse", PARSE_PATH, None, &headers, body).await
+    relay_kind(
+        &state,
+        &deployment.runner,
+        "parse",
+        PARSE_PATH,
+        None,
+        &headers,
+        body,
+    )
+    .await
 }
 
 pub(crate) async fn parse_named(
     State(state): State<ServerState>,
+    Extension(deployment): Extension<ActiveDeployment>,
     Path(name): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    relay_kind(&state, "parse", PARSE_PATH, Some(&name), &headers, body).await
+    relay_kind(
+        &state,
+        &deployment.runner,
+        "parse",
+        PARSE_PATH,
+        Some(&name),
+        &headers,
+        body,
+    )
+    .await
 }
 
 /// The `model` field of a request body, if it has one.
@@ -148,6 +200,7 @@ fn pick<'a, T>(
 
 async fn relay_kind(
     state: &ServerState,
+    runner: &switchyard_runner::Runner,
     kind: &str,
     path: &str,
     name: Option<&str>,
@@ -155,7 +208,7 @@ async fn relay_kind(
     body: Bytes,
 ) -> Response {
     let (selected_name, base_url, api_key_env, timeout) = match kind {
-        "embeddings" => match pick(kind, state.embeddings(), |c| c.model.as_str(), name, &body) {
+        "embeddings" => match pick(kind, runner.embeddings(), |c| c.model.as_str(), name, &body) {
             Ok((name, config)) => (
                 name,
                 config.base_url.as_str(),
@@ -164,7 +217,7 @@ async fn relay_kind(
             ),
             Err((status, message)) => return json_error(status, message),
         },
-        "rerank" => match pick(kind, state.rerank(), |c| c.model.as_str(), name, &body) {
+        "rerank" => match pick(kind, runner.rerank(), |c| c.model.as_str(), name, &body) {
             Ok((name, config)) => (
                 name,
                 config.base_url.as_str(),
@@ -173,7 +226,7 @@ async fn relay_kind(
             ),
             Err((status, message)) => return json_error(status, message),
         },
-        "parse" => match pick(kind, state.parse(), |c| c.model.as_str(), name, &body) {
+        "parse" => match pick(kind, runner.parse(), |c| c.model.as_str(), name, &body) {
             Ok((name, config)) => (
                 name,
                 config.base_url.as_str(),
@@ -254,9 +307,9 @@ async fn relay_request(
 
 /// Capability entries appended to `/v1/models` so the listing is truthful about
 /// non-chat backends as well as chat routes.
-pub(crate) fn capability_entries(state: &ServerState) -> Vec<Value> {
+pub(crate) fn capability_entries(runner: &switchyard_runner::Runner) -> Vec<Value> {
     let mut entries = Vec::new();
-    for (name, config) in state.embeddings() {
+    for (name, config) in runner.embeddings() {
         entries.push(json!({
             "id": name,
             "object": "model",
@@ -270,7 +323,7 @@ pub(crate) fn capability_entries(state: &ServerState) -> Vec<Value> {
             "capabilities": { "streaming": false, "tool_calling": false, "context_window": null },
         }));
     }
-    for (name, config) in state.rerank() {
+    for (name, config) in runner.rerank() {
         entries.push(json!({
             "id": name,
             "object": "model",
@@ -284,7 +337,7 @@ pub(crate) fn capability_entries(state: &ServerState) -> Vec<Value> {
             "capabilities": { "streaming": false, "tool_calling": false, "context_window": null },
         }));
     }
-    for (name, config) in state.parse() {
+    for (name, config) in runner.parse() {
         entries.push(json!({
             "id": name,
             "object": "model",
@@ -298,7 +351,7 @@ pub(crate) fn capability_entries(state: &ServerState) -> Vec<Value> {
             "capabilities": { "streaming": false, "tool_calling": false, "context_window": null },
         }));
     }
-    for (name, config) in state.search() {
+    for (name, config) in runner.search() {
         entries.push(json!({
             "id": name,
             "object": "model",

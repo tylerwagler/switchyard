@@ -1575,6 +1575,7 @@ seed = 17
                 total_tokens: Some(23),
                 reasoning_tokens: Some(5),
                 provider_cost: None,
+                cost_details: None,
             }),
         };
 

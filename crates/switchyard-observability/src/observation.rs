@@ -6,10 +6,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use switchyard_libsy::OutcomeMetadata;
 use switchyard_protocol::{ModelId, RoutingFallbackReason, Usage};
 
-/// One completed model call observed while serving an algorithm run.
+use crate::OutcomeMetadata;
+
+/// A model call outcome observed by the client or finalized by the host.
+/// For a live stream, the client can report a successful dispatch before the stream ends.
 #[derive(Clone, Debug)]
 pub struct ModelCallObservation {
     /// Model selected for the completed call.
@@ -20,9 +22,9 @@ pub struct ModelCallObservation {
     /// answered. They differ whenever one model id is served by more than one
     /// upstream, which is exactly the redundant-pair case attribution is for.
     pub upstream: Option<String>,
-    /// Whether the call completed successfully.
+    /// Whether the call succeeded at the observation point.
     pub is_success: bool,
-    /// Time spent waiting for the model call to resolve.
+    /// Elapsed time through the observation point.
     pub duration: Duration,
     /// Time to the first decoded event, for streamed responses only.
     ///
@@ -32,11 +34,11 @@ pub struct ModelCallObservation {
     /// responses, where the whole body arrives at once and there is no first
     /// token to be early or late.
     pub ttfb: Option<Duration>,
-    /// Normalized usage for a buffered successful response.
+    /// Normalized usage available at the observation point.
     pub usage: Option<Usage>,
 }
 
-/// Events emitted inline while [`crate::run()`] serves a routing request.
+/// Events emitted inline while the client serves a routing request.
 #[derive(Clone, Debug)]
 pub enum RunObservation {
     /// Metadata attached to the completed routing outcome.
@@ -45,7 +47,8 @@ pub enum RunObservation {
     LlmCall(ModelCallObservation),
     /// A completed decision call requested by the algorithm for routing work.
     DecisionCall(ModelCallObservation),
-    /// A completed terminal model call made from the routing outcome.
+    /// An answer attempt made from the routing outcome. A streaming attempt is
+    /// reported when the client returns the stream. Terminal usage arrives in the stream.
     AnswerCall(ModelCallObservation),
     /// Routing time recorded by the `switchyard.routing_overhead_ms` metric.
     RoutingOverhead(Duration),

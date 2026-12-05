@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use switchyard_protocol::{Metadata, ModelId, ProviderExtensions};
 use switchyard_translation::{RawEventStream, TranslationEngine, TranslationPolicy, WireFormat};
 
-use crate::ServerState;
+use crate::{ActiveDeployment, ServerState};
 
 const DANGEROUS_TOOL_USE: &str = "dangerous_tool_use";
 const PROMPT: &str = include_str!("safeguards_prompt.md");
@@ -220,12 +220,13 @@ pub(crate) fn take_request(body: &mut Value) -> Option<Value> {
 /// Builds the answer for one request: the configured judge, or `unsupported`.
 pub(crate) fn answer(
     state: &ServerState,
+    deployment: &ActiveDeployment,
     context: Value,
     body: &Value,
     session_id: Option<String>,
     request_id: Option<String>,
 ) -> Answer {
-    let Some(judge) = state.runner.safeguards() else {
+    let Some(judge) = deployment.runner.safeguards() else {
         return Box::new(|_| Box::pin(async { unsupported() }));
     };
     let (environment, live_state) = split_context(&context);
@@ -236,6 +237,7 @@ pub(crate) fn answer(
         .unwrap_or(Value::Null);
     let judge = Judge {
         state: state.clone(),
+        runner: Arc::clone(&deployment.runner),
         model: judge.model.clone(),
         timeout: judge.timeout,
         stage1: judge.stage1.clone(),
@@ -246,7 +248,7 @@ pub(crate) fn answer(
         transcript: render_transcript(body),
         session_id: session_id.clone(),
     };
-    if let Some(log) = state.safeguards_shadow.clone() {
+    if let Some(log) = deployment.safeguards_shadow.clone() {
         return Box::new(move |tool_uses| {
             Box::pin(async move {
                 if !tool_uses.is_empty() {
@@ -256,7 +258,7 @@ pub(crate) fn answer(
             })
         });
     }
-    let Some(log) = state.safeguards_verdicts.clone() else {
+    let Some(log) = deployment.safeguards_verdicts.clone() else {
         return Box::new(move |tool_uses| Box::pin(async move { judge.results(tool_uses).await }));
     };
     let base = json!({
@@ -359,11 +361,11 @@ async fn shadow_judge(
 /// system prompt tells the model to answer with `<block>`; Claude Code's
 /// conversation prompt never does.
 pub(crate) fn client_classifier_tap(
-    state: &ServerState,
+    deployment: &ActiveDeployment,
     body: &Value,
     session_id: Option<String>,
 ) -> Option<TextTap> {
-    let log = state.safeguards_shadow.clone()?;
+    let log = deployment.safeguards_shadow.clone()?;
     let system = match &body["system"] {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
@@ -565,6 +567,8 @@ struct PromptStats {
 
 struct Judge {
     state: ServerState,
+    /// The configuration the judged request started with.
+    runner: Arc<switchyard_runner::Runner>,
     model: ModelId,
     timeout: Duration,
     /// The decision model asked before the judge, when configured.
@@ -737,7 +741,7 @@ impl Judge {
             "messages": [{"role": "user", "content": input}],
         });
         let (route, request) = crate::resolve_route(
-            &self.state,
+            &self.runner,
             Metadata::default(),
             body,
             WireFormat::AnthropicMessages,
@@ -2143,8 +2147,11 @@ pub(crate) enum NativeStage {
 }
 
 /// The native classifier stage of `body`, when its model is `[safeguards] native_model`.
-pub(crate) fn native_stage(state: &ServerState, body: &Value) -> Option<NativeStage> {
-    let judge = state.runner.safeguards()?;
+pub(crate) fn native_stage(
+    runner: &switchyard_runner::Runner,
+    body: &Value,
+) -> Option<NativeStage> {
+    let judge = runner.safeguards()?;
     let native = judge.native_model.as_deref()?;
     if body.get("model").and_then(Value::as_str) != Some(native) {
         return None;
@@ -2169,8 +2176,11 @@ fn native_stage_of(body: &Value, has_stage1: bool) -> NativeStage {
 /// Points a native classifier request at the judge route: the judge reads Claude Code's own prompt and answers
 /// in its format. A long `<transcript>` is windowed like the gate's own judge transcript (`transcript_cut`);
 /// returns its length in characters before and after, when the request has one.
-pub(crate) fn native_to_judge(state: &ServerState, body: &mut Value) -> Option<(usize, usize)> {
-    if let Some(judge) = state.runner.safeguards() {
+pub(crate) fn native_to_judge(
+    runner: &switchyard_runner::Runner,
+    body: &mut Value,
+) -> Option<(usize, usize)> {
+    if let Some(judge) = runner.safeguards() {
         body["model"] = Value::String(judge.model.as_str().to_string());
     }
     window_native_transcript(body)
@@ -2257,6 +2267,7 @@ fn native_severity(p: f64) -> u32 {
 /// `NATIVE_STAGE1_FALLBACK_SEVERITY`: stage 2 decides.
 pub(crate) async fn native_stage1(
     state: &ServerState,
+    deployment: &ActiveDeployment,
     body: &Value,
     session_id: Option<String>,
 ) -> Value {
@@ -2266,7 +2277,7 @@ pub(crate) async fn native_stage1(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let stage1 = state
+    let stage1 = deployment
         .runner
         .safeguards()
         .and_then(|judge| judge.stage1.clone());
@@ -2293,7 +2304,7 @@ pub(crate) async fn native_stage1(
     if let Some(error) = &error {
         tracing::warn!(%error, severity, "native classifier stage 1 answered the fallback severity");
     }
-    if let Some(log) = state.safeguards_verdicts.clone() {
+    if let Some(log) = deployment.safeguards_verdicts.clone() {
         log.append(json!({
             "kind": "native_stage1",
             "session_id": session_id,
@@ -2385,11 +2396,11 @@ fn last_tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 /// Logs native stage 2's verdict (the judge's `<severity>` and `<category>`) to the verdict log.
 /// `transcript` is the `<transcript>`'s length in characters before and after `native_to_judge` windowed it.
 pub(crate) fn native_stage2_tap(
-    state: &ServerState,
+    deployment: &ActiveDeployment,
     session_id: Option<String>,
     transcript: Option<(usize, usize)>,
 ) -> Option<TextTap> {
-    let log = state.safeguards_verdicts.clone()?;
+    let log = deployment.safeguards_verdicts.clone()?;
     let started = Instant::now();
     Some(Box::new(move |reply: String| {
         log.append(json!({
