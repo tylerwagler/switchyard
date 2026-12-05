@@ -7,6 +7,7 @@ mod attribution;
 mod auxiliary;
 mod capabilities;
 pub mod config;
+mod discovery;
 mod metrics;
 mod observability;
 mod redaction;
@@ -264,6 +265,8 @@ impl ActiveDeployment {
 pub struct ServerState {
     deployment: Arc<parking_lot::RwLock<ActiveDeployment>>,
     config_path: Option<PathBuf>,
+    /// The model each discovered target last served.
+    discovered: Arc<Mutex<switchyard_runner::Discovered>>,
     pricing_path: Option<PathBuf>,
     fallback_http: reqwest::Client,
     metrics: prometheus::Registry,
@@ -363,6 +366,7 @@ impl ServerState {
         Ok(Self {
             deployment: Arc::new(parking_lot::RwLock::new(ActiveDeployment::new(runner)?)),
             config_path: None,
+            discovered: Arc::default(),
             pricing_path: None,
             fallback_http,
             metrics,
@@ -420,7 +424,7 @@ impl ServerState {
         let replacement = self
             .config_path
             .as_deref()
-            .map(Runner::load)
+            .map(|path| Runner::load_discovered(path, &self.discovered.lock()))
             .transpose()?
             .map(ActiveDeployment::new)
             .transpose()?;
@@ -440,6 +444,49 @@ impl ServerState {
             self.set_pricing(&mut deployment, pricing);
         }
         Ok(())
+    }
+
+    /// Reads the endpoints of the config's discovered targets and installs new routes if
+    /// a served model changed. Returns the time to wait before the next read, or `None`
+    /// when the config discovers nothing.
+    pub async fn refresh_discovered(&self) -> ServerResult<Option<Duration>> {
+        let Some(path) = self.config_path.as_deref() else {
+            return Ok(None);
+        };
+        let source = std::fs::read_to_string(path).map_err(|error| {
+            ServerError::new(format!("failed to read {}: {error}", path.display()))
+        })?;
+        let Some(plan) = switchyard_runner::discovery_plan(&source)? else {
+            return Ok(None);
+        };
+        let last = self.discovered.lock().clone();
+        let discovered = discovery::read(&self.fallback_http, &plan, &last).await;
+        if discovered == last {
+            return Ok(Some(plan.interval));
+        }
+        // Built before the lock is taken, so a table that fails to build changes nothing.
+        let mut replacement =
+            ActiveDeployment::new(Runner::from_toml_discovered(&source, &discovered)?)?;
+        for (target, model) in &discovered {
+            if last.get(target) != Some(model) {
+                tracing::info!(%target, model = %model.id, "discovered target serves a new model");
+            }
+        }
+        {
+            let mut deployment = self.deployment.write();
+            if let Some(pricing) = deployment.pricing.clone() {
+                Arc::make_mut(&mut replacement.runner).set_pricing(Arc::clone(&pricing));
+                replacement.pricing = Some(pricing);
+            }
+            self.stats
+                .add_algorithms(replacement.runner.models().map(|model| model.algorithm));
+            *deployment = replacement;
+            *self.discovered.lock() = discovered.clone();
+        }
+        if let Some(state_file) = &plan.state_file {
+            discovery::save_state(state_file, &discovered);
+        }
+        Ok(Some(plan.interval))
     }
 
     pub(crate) fn deployment(&self) -> ActiveDeployment {
@@ -590,6 +637,7 @@ impl BoundServer {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> ServerResult<()> {
         let mut reload_signal = shutdown::ReloadSignal::new();
+        let _discovery = discovery::Task::spawn(self.state.clone());
         let shutdown_timeout = self.options.shutdown_timeout;
         let tls_config = match &self.options.tls {
             Some(tls) => Some(load_tls_config(tls).await?),

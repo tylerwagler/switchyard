@@ -89,7 +89,15 @@ pub(crate) struct ModelPropertiesProbe {
 impl Runner {
     /// Loads and validates a version-1 deployment TOML file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, RunnerError> {
-        config::load_runner(path)
+        config::load_runner(path, &crate::Discovered::new())
+    }
+
+    /// Loads a deployment file whose discovered targets serve the models in `discovered`.
+    pub fn load_discovered(
+        path: impl AsRef<Path>,
+        discovered: &crate::Discovered,
+    ) -> Result<Self, RunnerError> {
+        config::load_runner(path, discovered)
     }
 
     /// Loads and validates a version-1 deployment TOML document.
@@ -97,6 +105,14 @@ impl Runner {
     /// Use [`Self::load`] when the deployment is stored in a file.
     pub fn from_toml(source: &str) -> Result<Self, RunnerError> {
         config::runner_from_toml(source)
+    }
+
+    /// Loads a deployment whose discovered targets serve the models in `discovered`.
+    pub fn from_toml_discovered(
+        source: &str,
+        discovered: &crate::Discovered,
+    ) -> Result<Self, RunnerError> {
+        config::runner_from_toml_discovered(source, discovered)
     }
 
     /// Builds a runner from named routes in caller-provided order.
