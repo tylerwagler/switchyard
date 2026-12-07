@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DeterministicIdPolicy","LossyConversionPolicy","PreservationPolicy","SamplingPolicy"],"struct":["TargetCapabilities","TranslationPolicy"]};
